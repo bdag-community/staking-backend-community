@@ -9,11 +9,12 @@ import transactionRecoveryService from "../services/transactionRecovery.service"
 import visibilityService from "../services/visibility.service";
 import governanceRepository from "../repositories/governance.repository";
 import { ContractDefinition, ContractRegistry, eventAbiFor, registryFromEnvironment } from "../contracts/contract-registry";
-import { confirmedHead, findReorgAncestor } from "../indexing/canonical";
-import { persistCanonicalRange, CanonicalRange, RangeProjection } from "../indexing/canonical-range.persistence";
+import { confirmedHead, findReorgAncestor, indexingOptions, reorgRewindTarget } from "../indexing/canonical";
+import { persistCanonicalRange, persistLegacyEventRange, legacyCursorKey, CanonicalRange, RangeProjection } from "../indexing/canonical-range.persistence";
 import { assertCanonicalRange, assertCanonicalRangeTail, CanonicalRangeObservation } from "../indexing/canonical-range.validation";
 import { mapBounded } from "../indexing/bounded-reads";
 import { verifyNetworkIdentity } from "../indexing/network-identity";
+import { loadEpochRelease } from '../services/epoch-release';
 import { nextIndexBlock, verifyIndexingBoundary } from '../indexing/start-boundary';
 
 interface CollectedStakingActivities {
@@ -26,6 +27,8 @@ class Indexer {
   private isIndexing: boolean;
   private readonly registry: ContractRegistry;
   private boundary = 0;
+  private readonly options = indexingOptions({chainId:Number(config.NETWORK_ID),scope:config.INDEXER_HISTORY_SCOPE,
+    fromBlock:config.INDEXER_START_BLOCK,confirmations:config.INDEXER_CONFIRMATIONS,batchSize:config.INDEXER_BATCH_SIZE,concurrency:config.INDEXER_BLOCK_CONCURRENCY});
 
   constructor() {
     this.provider = new RpcReadProvider(
@@ -39,29 +42,56 @@ class Indexer {
 
   async start(): Promise<void> {
     if (this.isIndexing) return;
-    await verifyNetworkIdentity(this.provider, Number(config.NETWORK_ID), config.EXPECTED_GENESIS_HASH);
-    const retainedBoundary=config.INDEXER_START_BLOCK ? await governanceRepository.indexingBoundary(config.INDEXER_START_BLOCK) : null;
-    this.boundary = await verifyIndexingBoundary(this.provider, config.INDEXER_START_BLOCK, config.INDEXER_START_BLOCK_HASH, this.registry.contracts,retainedBoundary);
+    await this.prepareBoundary();
     this.isIndexing = true;
     logger.info("Starting indexer sync...");
 
-    let startBlock = 0;
-    try {
-      startBlock = nextIndexBlock(this.boundary, await stakingRepository.getLatestIndexedBlock());
-    } catch (e: any) {
-      logger.error("Error fetching latest indexed block:", e);
-    }
+    const startBlock = nextIndexBlock(this.boundary, await stakingRepository.getLatestIndexedBlock());
+    void this.indexPastBlocks(startBlock);
+  }
 
-    this.indexPastBlocks(startBlock);
+  private async prepareBoundary(): Promise<void> {
+    await this.verifyIdentity();
+    const retainedBoundary=config.INDEXER_START_BLOCK ? await governanceRepository.indexingBoundary(config.INDEXER_START_BLOCK) : null;
+    const release=this.options.scope==='mainnet-activation'
+      ?await loadEpochRelease(config.GOVERNANCE_FIXTURE_MANIFEST_PATH,config.GOVERNANCE_FIXTURE_MANIFEST_HASH,Number(config.NETWORK_ID)):null;
+    if(this.options.scope==='mainnet-activation'&&!release?.mainnetProfile)throw Error('Mainnet activation scope requires a sealed profile');
+    this.boundary = await verifyIndexingBoundary(this.provider, config.INDEXER_START_BLOCK, config.INDEXER_START_BLOCK_HASH, this.registry.contracts,retainedBoundary,
+      release?.mainnetProfile?{profile:release.mainnetProfile,confirmations:config.INDEXER_CONFIRMATIONS}:undefined);
+  }
+
+  /** Import legacy events only. This never skips or advances the live reward index. */
+  async backfillLegacyHistory(batchSize = 10_000): Promise<void> {
+    if (this.options.scope !== 'mainnet-activation') throw new Error('Legacy history import requires Mainnet activation scope');
+    if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 10_000) throw new Error('Legacy backfill batch size must be between 1 and 10000');
+    await this.prepareBoundary();
+    const saved = await stakingRepository.getResyncState(legacyCursorKey(this.boundary));
+    for (let from = (saved ?? -1) + 1; from < this.boundary; from += batchSize) {
+      await this.verifyIdentity();
+      const to = Math.min(from + batchSize - 1, this.boundary - 1);
+      const before = (await this.collectBlock(to)).block;
+      const collected = await this.collectStakingActivities(from, to, undefined, true);
+      const numbers = [...new Set(collected.observations.map(log => log.blockNumber))];
+      const blocks = await mapBounded(numbers, this.options.concurrency, number => this.collectBlock(number));
+      const after = (await this.collectBlock(to)).block;
+      const anchor = (await this.collectBlock(this.boundary)).block;
+      if (anchor.hash.toLowerCase() !== config.INDEXER_START_BLOCK_HASH?.toLowerCase()) throw new Error('Mainnet activation anchor changed during legacy import');
+      await persistLegacyEventRange({
+        fromBlock: from, toBlock: to, activationBlock: this.boundary,
+        tailBefore: before.hash, tailAfter: after.hash,
+        blocks: blocks.map(entry => entry.block), observations: collected.observations, activities: collected.activities,
+      });
+      logger.info('Legacy event history imported', { fromBlock: from, toBlock: to, events: collected.activities.length });
+    }
   }
 
   async indexPastBlocks(fromBlock: number): Promise<void> {
     try {
-      await verifyNetworkIdentity(this.provider, Number(config.NETWORK_ID), config.EXPECTED_GENESIS_HASH);
+      await this.verifyIdentity();
       await this.reconcileCanonicalHistory();
       fromBlock = nextIndexBlock(this.boundary, await stakingRepository.getLatestIndexedBlock());
       let latestBlock = await this.confirmedHead();
-      const step = 20;
+      const step = this.options.batchSize;
 
       logger.info(`Indexing from block ${fromBlock} to ${latestBlock}`);
 
@@ -98,7 +128,7 @@ class Indexer {
   private async pollNewBlocks(): Promise<void> {
     const poll = async () => {
       try {
-        await verifyNetworkIdentity(this.provider, Number(config.NETWORK_ID), config.EXPECTED_GENESIS_HASH);
+        await this.verifyIdentity();
         await this.reconcileCanonicalHistory();
         const lastBlock = await stakingRepository.getLatestIndexedBlock();
         const currentBlock = await this.confirmedHead();
@@ -107,7 +137,9 @@ class Indexer {
           const fromBlock = lastBlock + 1;
           logger.info(`Polling: indexing from ${fromBlock} to ${currentBlock}`);
 
-          await this.persistRange(await this.collectRange(fromBlock, currentBlock));
+          for(let from=fromBlock;from<=currentBlock;from+=this.options.batchSize){
+            await this.persistRange(await this.collectRange(from,Math.min(currentBlock,from+this.options.batchSize-1)));
+          }
         }
 
         await this.indexUnresolvedTransactions();
@@ -146,9 +178,9 @@ class Indexer {
   private async collectRange(fromBlock: number, toBlock: number): Promise<CanonicalRange> {
     const prior = (await governanceRepository.recentBlocks(1))[0];
     const [staking, governance, collected] = await Promise.all([
-      this.collectStakingActivities(fromBlock, toBlock),
+      this.collectStakingActivities(fromBlock, toBlock, undefined, this.options.scope === 'mainnet-activation'),
       this.indexGovernanceEvents(fromBlock, toBlock),
-      mapBounded(Array.from({ length: toBlock - fromBlock + 1 }, (_, offset) => fromBlock + offset), 4, (number) => this.collectBlock(number)),
+      mapBounded(Array.from({ length: toBlock - fromBlock + 1 }, (_, offset) => fromBlock + offset), this.options.concurrency, (number) => this.collectBlock(number)),
     ]);
     const previousBlock = prior?.blockNumber === fromBlock - 1
       ? { number: prior.blockNumber, hash: prior.blockHash, parentHash: prior.parentHash, timestamp: prior.timestamp, miner: prior.miner }
@@ -187,6 +219,7 @@ class Indexer {
     fromBlock: number,
     toBlock: number,
     timestamp?: number,
+    strict = false,
   ): Promise<CollectedStakingActivities> {
     try {
       const eventTopics = [
@@ -225,15 +258,13 @@ class Indexer {
         const uniqueBlocks = [
           ...new Set(logs.map((l) => Number(l.blockNumber))),
         ];
-        await Promise.all(
-          uniqueBlocks.map(async (bn) => {
+        await mapBounded(uniqueBlocks, this.options.concurrency, async (bn) => {
             const b = await this.callWithRetry(() =>
               this.provider.getBlock(bn),
             );
             if (b) blockTimestamps.set(bn, b.timestamp);
             else throw new Error(`Could not fetch block ${bn}`);
-          }),
-        );
+          });
       } else if (timestamp !== undefined) {
         blockTimestamps.set(fromBlock, timestamp);
       } else {
@@ -247,7 +278,10 @@ class Indexer {
       for (const log of logs) {
         try {
           const parsedLog = iface.parseLog(log);
-          if (!parsedLog) continue;
+          if (!parsedLog) {
+            if (strict) throw new Error("Unrecognized legacy event");
+            continue;
+          }
 
           if (parsedLog.name === "Upgraded") {
             logger.info("Staking contract implementation upgraded", {
@@ -324,7 +358,7 @@ class Indexer {
             `Error parsing log for transaction ${log.transactionHash}:`,
             { error: e.message },
           );
-          if (e.message.includes("Missing timestamp")) throw e;
+          if (strict || e.message.includes("Missing timestamp")) throw e;
         }
       }
       }
@@ -353,12 +387,20 @@ class Indexer {
     return confirmedHead(head, config.INDEXER_CONFIRMATIONS);
   }
 
+  private async verifyIdentity(): Promise<void> {
+    const chainId = Number(config.NETWORK_ID);
+    const release = chainId === 1404
+      ? await loadEpochRelease(config.GOVERNANCE_FIXTURE_MANIFEST_PATH, config.GOVERNANCE_FIXTURE_MANIFEST_HASH, chainId)
+      : null;
+    await verifyNetworkIdentity(this.provider, chainId, config.EXPECTED_GENESIS_HASH, release?.mainnetProfile);
+  }
+
   private async reconcileCanonicalHistory(): Promise<void> {
     const stored = await governanceRepository.recentBlocks(config.INDEXER_REORG_HISTORY);
     if (stored.length === 0) return;
     const ancestor = await findReorgAncestor(stored.map((block) => ({ blockNumber: block.blockNumber, blockHash: block.blockHash })), async (blockNumber) => (await this.callWithRetry(() => this.provider.getBlock(blockNumber)))?.hash ?? null);
     if (ancestor === null) return;
-    const rewindTo = ancestor;
+    const rewindTo = reorgRewindTarget(ancestor, this.boundary, this.options.scope);
     logger.warn("Canonical parent mismatch; deleting derived data and rescanning", { rewindTo });
     await governanceRepository.rollbackAbove(rewindTo);
   }

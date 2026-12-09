@@ -4,7 +4,30 @@ import sequelize from "../models/db.model";
 import { Activation, ContractEvent, Credential, CredentialPool, Epoch, GovernanceProposal, IndexedBlock, IndexerState, PoolAddress, PoolEpochStat } from "../models/index.model";
 import StakingActivity from "../models/stakingActivity.model";
 import type { CanonicalBlock } from "../repositories/governance.repository";
-import { assertCanonicalRange, CanonicalRangeObservation } from "./canonical-range.validation";
+import { assertCanonicalRange, assertLegacyBackfillRange, CanonicalRangeObservation, LegacyBackfillRange } from "./canonical-range.validation";
+
+export const legacyCursorKey = (activation: number): string => `legacy_events_before_${activation}`;
+
+/** Historical legacy logs have a separate cursor and never certify the live reward index. */
+export async function persistLegacyEventRange(range: LegacyBackfillRange): Promise<void> {
+  assertLegacyBackfillRange(range);
+  await sequelize.transaction(async (transaction) => {
+    const key = legacyCursorKey(range.activationBlock);
+    await IndexerState.findOrCreate({ where: { key }, defaults: { key, lastBlock: -1 }, transaction });
+    const cursor = await IndexerState.findByPk(key, { transaction, lock: transaction.LOCK.UPDATE });
+    if (!cursor) throw new Error("Legacy backfill cursor is missing");
+    if (cursor.lastBlock >= range.toBlock) return;
+    if (range.fromBlock !== cursor.lastBlock + 1) throw new Error("Legacy backfill range has a gap or overlaps the cursor");
+    if (range.activities.length) {
+      await StakingActivity.bulkCreate(range.activities as any[], {
+        transaction,
+        updateOnDuplicate: ["eventType", "stakerAddress", "poolAddress", "fromPoolAddress", "toPoolAddress", "amount", "rawAmount", "unbondingPayout", "unbondingPayoutRaw", "blockNumber", "timestamp", "contractVersion"],
+        conflictAttributes: ["txHash", "logIndex", "contractVersion"],
+      });
+    }
+    await cursor.update({ lastBlock: range.toBlock }, { transaction });
+  });
+}
 
 export type RangeProjection =
   | { type: "credential"; data: Record<string, unknown> }

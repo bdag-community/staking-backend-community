@@ -2,8 +2,10 @@ import { Request, Response } from "express";
 import { catchAsync } from "../middlewares/catchAsync.middleware";
 import responseHelper from "../helpers/response.helper";
 import governanceService from "../services/governance.service";
+import {getIndexingStatus} from '../services/indexing-status';
 
 class GovernanceController {
+  public indexingStatus=catchAsync(async(_req:Request,res:Response)=>{responseHelper.success(res,{data:await getIndexingStatus()});});
   private param(value: string | string[] | undefined, name: string): string {
     if (typeof value !== "string") throw new Error(`Invalid ${name}`);
     return value;
