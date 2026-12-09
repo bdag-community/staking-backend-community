@@ -44,3 +44,7 @@ Native operator auto-stake can exist without a `Staked` event. Event backfill th
 Each response validates the network and indexed watermark against canonical RPC headers. `ready` requires index coverage from the declared start through a confirmed block within 256 blocks of the live head. It describes **current activation-scoped coverage**, not all pre-activation history. The API rejects indexed staking totals and pool listings with HTTP 503 while Mainnet indexing is incomplete. The frontend must also gate empty states on a fresh Mainnet-ready response and label partial Legacy discovery.
 
 `GET /api/v1/staker/:wallet/legacy` retains all indexed `v1` activities, including exits after activation, and includes the same `historyCoverage`. Full-history/Testnet defaults remain unchanged.
+
+## Single trusted reverse proxy
+
+Set `TRUST_PROXY_HOPS=1` only for a private API reachable exclusively through the trusted Caddy proxy. Caddy must replace `X-Forwarded-For` with the verified client address after checking its origin gate. Express then uses the nearest forwarded address for rate limits and ignores earlier caller-supplied entries. Direct API access must remain unavailable. The default is no proxy trust; values other than 0, 1 or false are rejected. Existing Testnet deployments are unchanged unless explicitly opted in.
