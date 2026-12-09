@@ -9,6 +9,17 @@ import { AppError } from '../helpers/appError.helper';
 import { legacyCursorKey } from '../indexing/canonical-range.persistence';
 
 export async function getIndexingStatus() {
+  try {
+    return await readIndexingStatus();
+  } catch (error) {
+    // Readiness is unavailable when RPC/DB/header verification fails. Keep
+    // explicit application statuses, and do not expose provider/SQL details.
+    if (Number(config.NETWORK_ID) !== 1404 || error instanceof AppError) throw error;
+    throw new AppError('Mainnet staking index verification is temporarily unavailable. Please try again shortly.', 503);
+  }
+}
+
+async function readIndexingStatus() {
   const chainId=Number(config.NETWORK_ID),provider=blockchainService.getProvider();
   const options=indexingOptions({chainId,scope:config.INDEXER_HISTORY_SCOPE,fromBlock:config.INDEXER_START_BLOCK,
     confirmations:config.INDEXER_CONFIRMATIONS,batchSize:config.INDEXER_BATCH_SIZE,concurrency:config.INDEXER_BLOCK_CONCURRENCY});

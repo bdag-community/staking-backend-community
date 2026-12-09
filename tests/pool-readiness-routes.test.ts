@@ -19,15 +19,20 @@ test('real pool routes fail closed on incomplete Mainnet indexing while direct c
   ]);
   const hash='0x'+'ab'.repeat(32);
   let ready=false;
+  let failure: 'rpc'|'database'|'watermark'|null=null;
   const provider={send:async(method:string,args:unknown[])=>{
+    if(failure==='rpc')throw new Error('upstream transport failed with private endpoint details');
     if(method==='eth_chainId')return '0x57c';
     if(method==='eth_getBlockByNumber')return args[0]==='0x0'?{hash:profile.genesisHash,stateRoot:profile.genesisStateRoot}:profile.baseline;
     throw Error('Unexpected identity read');
-  },getBlock:async(block:number|string)=>block===0?{hash:profile.genesisHash}:{number:block==='latest'?300:block,hash,timestamp:1}};
+  },getBlock:async(block:number|string)=>block===0?{hash:profile.genesisHash}:{number:block==='latest'?300:block,hash:failure==='watermark'&&block===236?'0x'+'cd'.repeat(32):hash,timestamp:1}};
   t.mock.method(logger,'error',()=>undefined);
   t.mock.method(logger,'info',()=>undefined);
   t.mock.method(blockchain,'getProvider',()=>provider);
-  t.mock.method(models.sequelize,'transaction',async(_options:unknown,fn:(tx:unknown)=>unknown)=>fn({}));
+  t.mock.method(models.sequelize,'transaction',async(_options:unknown,fn:(tx:unknown)=>unknown)=>{
+    if(failure==='database')throw new Error('database connection failed with private endpoint details');
+    return fn({});
+  });
   t.mock.method(models.IndexerState,'findByPk',async(key:string)=>ready&&key==='last_indexed_block'?{lastBlock:236}:null);
   t.mock.method(models.IndexedBlock,'findByPk',async()=>({blockNumber:236,blockHash:hash}));
   t.mock.method(repository,'getAllPools',async()=>[]);
@@ -53,6 +58,22 @@ test('real pool routes fail closed on incomplete Mainnet indexing while direct c
     ready=true;
     assert.equal((await fetch(base+'/pools')).status,200);
     assert.equal((await fetch(base+'/topPools')).status,200);
+    for(const mode of ['rpc','database','watermark'] as const){
+      failure=mode;
+      for(const path of ['/topPools','/indexing/status']){
+        const response=await fetch(base+path),body=await response.json() as {success:boolean;message:string};
+        assert.equal(response.status,503,mode+' '+path);
+        assert.equal(body.success,false);
+        assert.equal(body.message,'Mainnet staking index verification is temporarily unavailable. Please try again shortly.');
+      }
+    }
+    failure=null;
+    const originalDigest=config.GOVERNANCE_FIXTURE_MANIFEST_HASH;
+    config.GOVERNANCE_FIXTURE_MANIFEST_HASH='0'.repeat(64);
+    const unavailable=await fetch(base+'/indexing/status');
+    assert.equal(unavailable.status,503);
+    assert.equal((await unavailable.json() as {message:string}).message,'Epoch release digest mismatch');
+    config.GOVERNANCE_FIXTURE_MANIFEST_HASH=originalDigest;
     ready=false;config.NETWORK_ID='1043';
     assert.equal((await fetch(base+'/pools')).status,200);
     assert.equal((await fetch(base+'/topPools')).status,200);
