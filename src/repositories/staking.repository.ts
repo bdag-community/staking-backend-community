@@ -11,6 +11,7 @@ import { getCursorWhere } from "../helpers/pagination.helper";
 import { PoolQueryFilters } from "../interfaces/staking.interface";
 import config from "../config/app.config";
 import { ethers } from "ethers";
+import { registryFromEnvironment } from '../contracts/contract-registry';
 
 class StakingRepository {
   private buildPoolWhereClause(
@@ -500,6 +501,14 @@ class StakingRepository {
     stakedFundsReclaimedRaw: string;
   }> {
     const table = this.getStakingActivityTableName();
+    // Separate Mainnet contracts must not match V2 payouts to Legacy principal
+    // or inflate V2 totals while historical Legacy events are imported.
+    const contractVersions = Number(config.NETWORK_ID) === 1404
+      ? registryFromEnvironment(config.STAKING_CONTRACTS_JSON, config.STAKING_CONTRACT_ADDRESS).contracts
+        .filter(entry => entry.kind === 'staking' && entry.version !== 'v1' && entry.address === config.STAKING_CONTRACT_ADDRESS.toLowerCase())
+        .map(entry => entry.version)
+      : undefined;
+    if (contractVersions?.length === 0) throw new Error('Active Mainnet staking history source is unavailable');
     const activities: any[] = await StakingActivity.sequelize!.query(
       `
       SELECT
@@ -508,11 +517,12 @@ class StakingRepository {
         "unbondingPayoutRaw"
       FROM ${table}
       WHERE "stakerAddress" = :stakerAddress
+        ${contractVersions ? 'AND "contractVersion" IN (:contractVersions)' : ''}
         AND "eventType" IN ('Unstaked', 'StakeClaimed')
       ORDER BY "blockNumber" ASC, "logIndex" ASC, "id" ASC
       `,
       {
-        replacements: { stakerAddress: stakerAddress.toLowerCase() },
+        replacements: { stakerAddress: stakerAddress.toLowerCase(), ...(contractVersions ? { contractVersions } : {}) },
         type: QueryTypes.SELECT,
       },
     );
