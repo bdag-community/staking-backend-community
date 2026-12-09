@@ -13,6 +13,7 @@ import apyService from "./apy.service";
 import { buildEligibilitySnapshot, parseEligibilityManifest, EligibilityRpc } from "./governance-eligibility";
 import { createReadSingleFlight } from "./read-single-flight";
 import { loadEpochRelease } from "./epoch-release";
+import { getIndexingStatus } from './indexing-status';
 
 const MAX_REGISTRATION_AGE_MS = 15 * 60 * 1000;
 const MAX_TEXT_LENGTH = 2_000;
@@ -186,7 +187,8 @@ export class GovernanceService {
     const legacy = this.registry.contracts.find(contract => contract.kind === 'staking' && contract.version === 'v1');
     const activities = legacy ? await governanceRepository.legacyActivity(normalized, legacy.version) : [];
     const repair = await governanceRepository.getRepair(normalized);
-    return { wallet: normalized, contractBoundary: boundary ?? null, activities: activities.map((activity) => activity.toJSON()), repair: repair?.toJSON() ?? null };
+    const historyCoverage=Number(config.NETWORK_ID)===1404?await getIndexingStatus():undefined;
+    return { wallet: normalized, contractBoundary: boundary ?? null, activities: activities.map((activity) => activity.toJSON()), repair: repair?.toJSON() ?? null, ...(historyCoverage?{historyCoverage}:{}) };
   }
 
   public async getPoolFigures(address: string) {

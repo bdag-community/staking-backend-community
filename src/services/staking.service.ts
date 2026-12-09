@@ -1,4 +1,5 @@
 import { ethers } from "ethers";
+import {requireMainnetIndexReady} from './indexing-status';
 import stakingRepository from "../repositories/staking.repository";
 import blockchainService from "./blockchain.service";
 import apyService from "./apy.service";
@@ -46,6 +47,7 @@ class StakingService {
     stakerAddress: string
   ): Promise<StakerTotalStakedResponse> {
     try {
+      await requireMainnetIndexReady();
       const allPools = await stakingRepository.getAllPools();
       const poolAddresses = allPools.map((p) => p.address);
       const claimedTotals = await stakingRepository.getClaimedTotals(
@@ -226,6 +228,7 @@ class StakingService {
 
   public async getPoolAddresses(filters?: PoolQueryFilters) {
     try {
+      await requireMainnetIndexReady();
       const [pools, latestBlock] = await Promise.all([
         stakingRepository.getAllPools(undefined, undefined, filters),
         blockchainService.getLatestBlock(),
