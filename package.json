@@ -16,7 +16,8 @@
     "repair:staking-nonce": "tsx src/scripts/repairStakingNonce.ts",
     "repair:staking-nonce:dist": "node dist/scripts/repairStakingNonce.js",
     "devnet:nonce-repair-test": "tsx src/scripts/devnetNonceRepairTest.ts",
-    "migrate": "node dist/scripts/migrate.js"
+    "migrate": "node dist/scripts/migrate.js",
+    "backfill:legacy": "node dist/scripts/backfillLegacyHistory.js"
   },
   "author": "",
   "license": "ISC",

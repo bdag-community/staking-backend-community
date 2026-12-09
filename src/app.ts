@@ -6,10 +6,11 @@ import { errorHandler } from "./middlewares/error.middleware";
 import { requestLogger } from "./middlewares/logger.middleware";
 // import { dynamicRateLimiter } from "./middlewares/rateLimiting.middleware";
 import responseHelper from "./helpers/response.helper";
-import {allowedApiOrigin} from './middlewares/origin-policy';
+import {allowedApiOrigin, trustedProxyHops} from './middlewares/origin-policy';
 import {rateLimit} from 'express-rate-limit';
 
 const app = express();
+app.set('trust proxy', trustedProxyHops(process.env.TRUST_PROXY_HOPS));
 
 app.use(helmet());
 app.use((req,res,next)=>{

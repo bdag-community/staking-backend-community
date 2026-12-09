@@ -9,6 +9,25 @@ export interface CanonicalRangeObservation {
   blockHash: string;
 }
 
+export interface LegacyBackfillRange {
+  fromBlock:number;toBlock:number;activationBlock:number;tailBefore:string;tailAfter:string;
+  blocks:readonly {number:number;hash:string}[];
+  observations:readonly CanonicalRangeObservation[];
+  activities:Record<string,unknown>[];
+}
+
+export function assertLegacyBackfillRange(range:LegacyBackfillRange) {
+  if(!Number.isSafeInteger(range.fromBlock)||!Number.isSafeInteger(range.toBlock)||range.fromBlock<0||range.toBlock<range.fromBlock||range.toBlock>=range.activationBlock)throw Error('Invalid legacy backfill range');
+  if(!/^0x[0-9a-f]{64}$/i.test(range.tailBefore)||range.tailBefore.toLowerCase()!==range.tailAfter.toLowerCase())throw Error('Legacy backfill tail changed during collection');
+  const headers=new Map(range.blocks.map(block=>[block.number,block.hash.toLowerCase()]));
+  const observed=new Set<number>();
+  for(const log of range.observations){
+    if(log.blockNumber<range.fromBlock||log.blockNumber>range.toBlock||headers.get(log.blockNumber)!==log.blockHash.toLowerCase())throw Error('Legacy event is not on the canonical branch');
+    observed.add(log.blockNumber);
+  }
+  for(const activity of range.activities)if(activity.contractVersion!=='v1'||typeof activity.blockNumber!=='number'||!observed.has(activity.blockNumber))throw Error('Non-legacy or unverified activity in backfill');
+}
+
 export interface CanonicalRangeForValidation {
   blocks: readonly CanonicalRangeBlock[];
   observations: readonly CanonicalRangeObservation[];
