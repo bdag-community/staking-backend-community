@@ -183,7 +183,8 @@ export class GovernanceService {
     const normalized = ethers.getAddress(wallet).toLowerCase();
     const firstV2 = this.registry.contracts.find((contract) => contract.kind === "staking" && contract.version !== "v1");
     const boundary = firstV2?.fromBlock;
-    const activities = boundary === undefined ? [] : await governanceRepository.legacyActivity(normalized, boundary - 1);
+    const legacy = this.registry.contracts.find(contract => contract.kind === 'staking' && contract.version === 'v1');
+    const activities = legacy ? await governanceRepository.legacyActivity(normalized, legacy.version) : [];
     const repair = await governanceRepository.getRepair(normalized);
     return { wallet: normalized, contractBoundary: boundary ?? null, activities: activities.map((activity) => activity.toJSON()), repair: repair?.toJSON() ?? null };
   }

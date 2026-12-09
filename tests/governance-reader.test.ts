@@ -47,6 +47,37 @@ test('native operator-owned shares can be read without registering a receipt poo
  assert.deepEqual(result.staking.pools,[wallet]);
 });
 
+test('dual-contract discovery reads operator shares from the release-selected V2, never legacy', async () => {
+ const {provider}=fixture();
+ const legacy='0x0000000000000000000000000000000000000031';
+ const active='0x0000000000000000000000000000000000000032';
+ const clockAddress='0x1000000000000000000000000000000000000002';
+ const dual=new ContractRegistry([
+  {kind:'staking',version:'v1',address:legacy,fromBlock:0},
+  {kind:'staking',version:'v2',address:active,fromBlock:1},
+  {kind:'stakingCredential',version:'staking-credential',address,fromBlock:1},
+ ]);
+ const release={interfaceVersion:'3' as const,reader:clockAddress,codeHash:ethers.keccak256('0x6000'),stakingSource:legacy,activeStakingSource:active};
+ const original=provider.send.bind(provider), clock=new ethers.Interface(versionedClockAbi);
+ const stakingInterface=new ethers.Interface(eventAbiFor('staking'));
+ provider.send=async(method,params)=>{
+  if(method==='eth_getCode')return '0x6000';
+  if(method==='eth_call'){
+   const tx=params[0] as {to:string;data:string};
+   if(tx.to===clockAddress)return clock.encodeFunctionResult('clockSource',[legacy]);
+   if(tx.to===legacy||tx.to===active){
+    assert.equal(tx.to,active,'operator shares must use the active V2 address');
+    return stakingInterface.encodeFunctionResult('poolTotalShares',[1n]);
+   }
+  }
+  return original(method,params);
+ };
+ const reader=new GovernanceReader(provider as unknown as ethers.JsonRpcProvider,dual,8008,genesis,async()=>release);
+ assert.deepEqual((await reader.votingSources(wallet,{blockNumber:110,blockHash:'0x'+'cd'.repeat(32),pools:[]})).pools,[wallet]);
+ const missing=new GovernanceReader(provider as unknown as ethers.JsonRpcProvider,dual,8008,genesis,async()=>({...release,activeStakingSource:wallet}));
+ await assert.rejects(missing.votingSources(wallet,{blockNumber:110,blockHash:'0x'+'cd'.repeat(32),pools:[]}),/staking.*configured/i);
+});
+
 test('voting source discovery keeps all historical pools and includes recent unregistered staking/redelegation', async () => {
  const {provider}=fixture();
  const staking='0x0000000000000000000000000000000000000031';

@@ -248,8 +248,8 @@ export class GovernanceRepository {
     return Boolean(await PoolRegistrationNonce.findOne({where:{nonce,...(poolAddress?{poolAddress}: {})}}));
   }
 
-  public async legacyActivity(wallet: string, beforeBlock: number): Promise<StakingActivity[]> {
-    return StakingActivity.findAll({ where: { stakerAddress: ethers.getAddress(wallet).toLowerCase(), blockNumber: { [Op.lte]: beforeBlock } }, order: [["blockNumber", "DESC"], ["logIndex", "DESC"]] });
+  public async legacyActivity(wallet: string, contractVersion: string): Promise<StakingActivity[]> {
+    return StakingActivity.findAll({ where: { stakerAddress: ethers.getAddress(wallet).toLowerCase(), contractVersion }, order: [["blockNumber", "DESC"], ["logIndex", "DESC"]] });
   }
 }
 

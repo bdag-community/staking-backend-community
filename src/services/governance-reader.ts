@@ -134,7 +134,9 @@ export class GovernanceReader {
    }
   }
   const definition = this.registry.at(head.number).find(item => item.kind === 'stakingCredential');
-  const staking = this.registry.at(head.number).find(item => item.kind === 'staking');
+  const activeSource = context.epochRelease?.activeStakingSource?.toLowerCase();
+  const staking = this.registry.at(head.number).find(item => item.kind === 'staking'
+   && (!activeSource || item.address === activeSource));
   if (!definition || !staking) throw new AppError('Staking voting is not configured on this network', 503);
   const [epoch, shares] = await Promise.all([this.call<bigint>(context, definition, 'currentEpoch'), this.call<bigint>(context, staking, 'poolTotalShares', [wallet])]);
   if (shares > 0n) add(wallet);

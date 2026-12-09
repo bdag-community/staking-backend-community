@@ -14,6 +14,7 @@ import { persistCanonicalRange, CanonicalRange, RangeProjection } from "../index
 import { assertCanonicalRange, assertCanonicalRangeTail, CanonicalRangeObservation } from "../indexing/canonical-range.validation";
 import { mapBounded } from "../indexing/bounded-reads";
 import { verifyNetworkIdentity } from "../indexing/network-identity";
+import { loadEpochRelease } from '../services/epoch-release';
 import { nextIndexBlock, verifyIndexingBoundary } from '../indexing/start-boundary';
 
 interface CollectedStakingActivities {
@@ -39,7 +40,7 @@ class Indexer {
 
   async start(): Promise<void> {
     if (this.isIndexing) return;
-    await verifyNetworkIdentity(this.provider, Number(config.NETWORK_ID), config.EXPECTED_GENESIS_HASH);
+    await this.verifyIdentity();
     const retainedBoundary=config.INDEXER_START_BLOCK ? await governanceRepository.indexingBoundary(config.INDEXER_START_BLOCK) : null;
     this.boundary = await verifyIndexingBoundary(this.provider, config.INDEXER_START_BLOCK, config.INDEXER_START_BLOCK_HASH, this.registry.contracts,retainedBoundary);
     this.isIndexing = true;
@@ -57,7 +58,7 @@ class Indexer {
 
   async indexPastBlocks(fromBlock: number): Promise<void> {
     try {
-      await verifyNetworkIdentity(this.provider, Number(config.NETWORK_ID), config.EXPECTED_GENESIS_HASH);
+      await this.verifyIdentity();
       await this.reconcileCanonicalHistory();
       fromBlock = nextIndexBlock(this.boundary, await stakingRepository.getLatestIndexedBlock());
       let latestBlock = await this.confirmedHead();
@@ -98,7 +99,7 @@ class Indexer {
   private async pollNewBlocks(): Promise<void> {
     const poll = async () => {
       try {
-        await verifyNetworkIdentity(this.provider, Number(config.NETWORK_ID), config.EXPECTED_GENESIS_HASH);
+        await this.verifyIdentity();
         await this.reconcileCanonicalHistory();
         const lastBlock = await stakingRepository.getLatestIndexedBlock();
         const currentBlock = await this.confirmedHead();
@@ -351,6 +352,14 @@ class Indexer {
   private async confirmedHead(): Promise<number> {
     const head = await this.provider.getBlockNumber();
     return confirmedHead(head, config.INDEXER_CONFIRMATIONS);
+  }
+
+  private async verifyIdentity(): Promise<void> {
+    const chainId = Number(config.NETWORK_ID);
+    const release = chainId === 1404
+      ? await loadEpochRelease(config.GOVERNANCE_FIXTURE_MANIFEST_PATH, config.GOVERNANCE_FIXTURE_MANIFEST_HASH, chainId)
+      : null;
+    await verifyNetworkIdentity(this.provider, chainId, config.EXPECTED_GENESIS_HASH, release?.mainnetProfile);
   }
 
   private async reconcileCanonicalHistory(): Promise<void> {
