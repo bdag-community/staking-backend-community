@@ -272,6 +272,7 @@ class StakingService {
     search?: string
   ): Promise<PoolListResponse> {
     try {
+      await requireMainnetIndexReady();
       const decodedCursor = decodeCursor(
         cursor,
         PAGINATION_CONSTANTS.MINERS_CURSOR_KEYS
@@ -356,6 +357,7 @@ class StakingService {
     }
   ): Promise<PoolDetailResponse | null> {
     try {
+      await requireMainnetIndexReady();
       const pool = await stakingRepository.findPoolByAddress(poolAddress);
       if (!pool) return null;
 
@@ -418,6 +420,7 @@ class StakingService {
   private readonly CACHE_TTL = 30 * 1000;
 
   public async getGlobalStats() {
+    await requireMainnetIndexReady();
     const now = Date.now();
     if (
       this.globalStatsCache &&
@@ -727,6 +730,7 @@ class StakingService {
   }
   public async getTopPools(limit: number = 4) {
     try {
+      await requireMainnetIndexReady();
       const pools = await stakingRepository.getAllPools();
 
       const [latestBlock, globalTally, minerSplit] = await Promise.all([

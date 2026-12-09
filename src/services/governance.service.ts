@@ -13,7 +13,7 @@ import apyService from "./apy.service";
 import { buildEligibilitySnapshot, parseEligibilityManifest, EligibilityRpc } from "./governance-eligibility";
 import { createReadSingleFlight } from "./read-single-flight";
 import { loadEpochRelease } from "./epoch-release";
-import { getIndexingStatus } from './indexing-status';
+import { getIndexingStatus, requireMainnetIndexReady } from './indexing-status';
 
 const MAX_REGISTRATION_AGE_MS = 15 * 60 * 1000;
 const MAX_TEXT_LENGTH = 2_000;
@@ -192,6 +192,7 @@ export class GovernanceService {
   }
 
   public async getPoolFigures(address: string) {
+    await requireMainnetIndexReady();
     const normalized = ethers.getAddress(address).toLowerCase();
     const [pool, terms, principal, assets, shares, stakers, latestBlock] = await Promise.all([
       stakingRepository.findPoolByAddress(normalized), governanceRepository.getPoolTerms(normalized),
