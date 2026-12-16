@@ -5,6 +5,8 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
+import { Interface, parseEther, zeroPadValue, type Filter } from 'ethers';
+import { eventAbiFor } from '../src/contracts/contract-registry';
 
 test('real pool routes fail closed on incomplete Mainnet indexing while direct contract reads remain available',async(t)=>{
   const profilePath=fileURLToPath(new URL('./fixtures/mainnet-profile.fixture.json',import.meta.url));
@@ -21,9 +23,10 @@ test('real pool routes fail closed on incomplete Mainnet indexing while direct c
   const hash='0x'+'ab'.repeat(32);
   let ready=false;
   let failure: 'rpc'|'database'|'watermark'|null=null;
-  const provider={send:async(method:string,args:unknown[])=>{
+  const provider={getLogs:async (_filter:Filter)=>[],send:async(method:string,args:unknown[])=>{
     if(failure==='rpc')throw new Error('upstream transport failed with private endpoint details');
     if(method==='eth_chainId')return '0x57c';
+    if(method==='eth_getBlockByNumber' && args[0]==='0x12c') return {number:args[0],hash};
     if(method==='eth_getBlockByNumber')return args[0]==='0x0'?{hash:profile.genesisHash,stateRoot:profile.genesisStateRoot}:profile.baseline;
     throw Error('Unexpected identity read');
   },getBlock:async(block:number|string)=>block===0?{hash:profile.genesisHash}:{number:block==='latest'?300:block,hash:failure==='watermark'&&block===236?'0x'+'cd'.repeat(32):hash,timestamp:1}};
@@ -126,6 +129,175 @@ test('real pool routes fail closed on incomplete Mainnet indexing while direct c
       ready = false;
       assert.equal((await fetch(base + '/global-stats')).status, 503);
       ready = true;
+    });
+    await t.test('Mainnet wallet reads use the indexed boundary and recent staking logs', async sub => {
+      const directory = Array.from({length: 64}, (_, i) => ({address: '0x' + (i + 1).toString(16).padStart(40,'0')}));
+      const [indexed, recent, moved, exiting] = directory.map(row => row.address);
+      const wallet = '0x' + '12'.repeat(20);
+      const unit = parseEther('1');
+      const iface = new Interface(eventAbiFor('staking', 'v2'));
+      const event = (name: string, args: unknown[], blockNumber: number) => ({
+        ...iface.encodeEventLog(iface.getEvent(name)!, args),
+        address: profile.stakingProxy, blockNumber, blockHash: hash, removed: false,
+      });
+      const pending = [
+        // Log amounts are discovery evidence. Only pinned contract reads give the balance.
+        event('Staked', [wallet, 8n * unit, recent], 237),
+        event('Redelegated', [wallet, 2n * unit, indexed, moved], 300),
+      ];
+      const claims = {totalClaimedRaw: String(4n * unit), rewardsClaimedRaw: String(unit), stakedFundsReclaimedRaw: String(3n * unit)};
+      sub.mock.method(repository, 'getAllPools', async () => directory);
+      sub.mock.method(repository, 'findUniquePoolsByStaker', async () => []);
+      sub.mock.method(repository, 'getClaimedTotals', async () => claims);
+      const sources = sub.mock.method(governanceRepository, 'stakingSourcePools', async () => ({
+        blockNumber: 236, blockHash: hash, pools: [indexed, exiting],
+      }));
+      const logs = sub.mock.method(provider, 'getLogs', async () => pending);
+      const unbonding = sub.mock.method(blockchain, 'getUnbondingRequests', async () => [
+        {pool: exiting, amount: 5n * unit, isClaimed: false},
+        {pool: exiting, amount: 7n * unit, isClaimed: true},
+      ]);
+      const principal = sub.mock.method(blockchain, 'getPoolStakerAmount', async (poolAddress: string) => {
+        await setImmediate();
+        if (poolAddress === recent) return 3n * unit;
+        if (poolAddress === moved) return 2n * unit;
+        return 0n;
+      });
+      const yields = sub.mock.method(blockchain, 'getPoolStakerYield', async (poolAddress: string) =>
+        poolAddress === recent || poolAddress === moved ? unit / 2n : 0n);
+      const estimates = sub.mock.method(apy, 'calculateApy', async () => ({totalStaked:'100', weeklyYield:'10'}));
+      const request = (path: string) => fetch(base + '/staker/' + path + '/' + wallet);
+
+      await sub.test('totals and rewards share pinned wallet reads without scanning unrelated pools', {timeout: 3000}, async child => {
+        // Align the two independent readiness checks after asynchronous manifest reads.
+        const readBlock = provider.getBlock;
+        let heads = 0, release!: () => void;
+        const bothReady = new Promise<void>(resolve => { release = resolve; });
+        child.mock.method(provider, 'getBlock', async (block: number | string) => {
+          if (block === 'latest') {
+            if (++heads === 2) release();
+            await bothReady;
+          }
+          return readBlock(block);
+        });
+        const [total, rewards] = await Promise.all([
+          staking.getStakerTotalStaked(wallet), staking.getUserRewardsAcrossPools(wallet),
+        ]);
+        assert.equal(sources.mock.callCount(), 1);
+        assert.equal(sources.mock.calls[0].arguments[0], wallet);
+        assert.equal(logs.mock.callCount(), 1);
+        const [filter] = logs.mock.calls[0].arguments;
+        assert.equal(filter.address, profile.stakingProxy);
+        assert.equal(filter.fromBlock, 237);
+        assert.equal(filter.toBlock, 300);
+        assert.equal(filter.topics?.[1], zeroPadValue(wallet, 32));
+        for (const log of pending) assert.ok(filter.topics?.[0]?.includes(log.topics[0]));
+        assert.deepEqual(unbonding.mock.calls.map(call => call.arguments), [[wallet, 300]]);
+        const readPools = principal.mock.calls.map(call => call.arguments[0]).sort();
+        assert.deepEqual(readPools, [indexed, recent, moved, exiting, wallet].sort());
+        for (const call of [...principal.mock.calls, ...yields.mock.calls]) {
+          assert.deepEqual(call.arguments.slice(1), [wallet, 300]);
+        }
+        assert.deepEqual(estimates.mock.calls.map(call => call.arguments[0]).sort(), [recent, moved]);
+        assert.deepEqual(total.pools.filter(row => parseEther(row.amount) > 0n).map(row => row.poolAddress), [moved, recent]);
+        assert.equal(total.totalStaked, '5.0');
+        assert.equal(total.weeklyEarnings, '0.5');
+        assert.equal(total.totalClaimedAmount, '4.0');
+        assert.equal(total.totalUnbonding, '5.0');
+        assert.deepEqual(total.pools.map(row => row.poolAddress).sort(), [recent, moved, exiting]);
+        assert.equal(total.pools.find(row => row.poolAddress === exiting)?.unbondingAmount, '5.0');
+        assert.equal(rewards.totalPendingRewards, '1.0');
+        assert.deepEqual(rewards.pools.map(row => row.poolAddress).sort(), [recent, moved]);
+      });
+
+      await sub.test('rewards need no APY and a fresh wallet read includes miner self-stake', async child => {
+        child.mock.method(apy, 'calculateApy', async () => { throw Error('unnecessary APY read'); });
+        child.mock.method(provider, 'getLogs', async () => []);
+        child.mock.method(blockchain, 'getPoolStakerAmount', async (address: string) =>
+          [indexed, wallet].includes(address) ? unit : 0n);
+        child.mock.method(blockchain, 'getPoolStakerYield', async (address: string) =>
+          [indexed, wallet].includes(address) ? unit : 0n);
+        const rewards = await staking.getUserRewardsAcrossPools(wallet);
+        assert.equal(rewards.totalPendingRewards, '2.0');
+        assert.deepEqual(rewards.pools.map(row => row.poolAddress).sort(), [indexed, wallet]);
+      });
+
+      await sub.test('unready indexes cannot return empty rewards or stale totals', async () => {
+        ready = false;
+        try {
+          for (const path of ['rewards', 'totalStaked']) assert.equal((await request(path)).status, 503, path);
+        } finally { ready = true; }
+      });
+
+      await sub.test('an unbonding-only pool is shown even without indexed or recent stake events', async child => {
+        child.mock.method(governanceRepository, 'stakingSourcePools', async () => ({
+          blockNumber: 236, blockHash: hash, pools: [],
+        }));
+        child.mock.method(provider, 'getLogs', async () => []);
+        const total = await staking.getStakerTotalStaked(wallet);
+        assert.equal(parseEther(total.totalStaked), 0n);
+        assert.equal(total.totalUnbonding, '5.0');
+        assert.deepEqual(total.pools.map(row => row.poolAddress), [exiting]);
+      });
+
+      await sub.test('failed principal reads return a safe 503 and can be retried immediately', async child => {
+        let failing = true;
+        child.mock.method(blockchain, 'getPoolStakerAmount', async (address: string) => {
+          if (failing && address === moved) throw Error('private provider failure');
+          return address === moved ? unit : 0n;
+        });
+        for (const path of ['totalStaked', 'rewards']) {
+          const response = await request(path);
+          assert.equal(response.status, 503, path);
+          assert.doesNotMatch(await response.text(), /private provider/);
+        }
+        failing = false;
+        const response = await request('totalStaked');
+        assert.equal(response.status, 200);
+        assert.equal((await response.json()).data.totalStaked, '1.0');
+      });
+
+      await sub.test('a changed source boundary invalidates the wallet snapshot', async child => {
+        child.mock.method(governanceRepository, 'stakingSourcePools', async () => ({
+          blockNumber: 236, blockHash: '0x' + 'cd'.repeat(32), pools: [indexed],
+        }));
+        assert.equal((await request('totalStaked')).status, 503);
+      });
+
+      await sub.test('a changed head after contract reads invalidates both totals and rewards', async child => {
+        const send = provider.send;
+        let changed = false;
+        child.mock.method(blockchain, 'getPoolStakerAmount', async () => {
+          changed = true;
+          return unit;
+        });
+        // Simulate a cached getBlock that still returns the original hash.
+        child.mock.method(provider, 'send', async (method:string, args:unknown[]) => {
+          if (changed && method === 'eth_getBlockByNumber' && args[0] === '0x12c') {
+            return {number:args[0], hash:'0x' + 'ef'.repeat(32)};
+          }
+          return send(method,args);
+        });
+        for (const path of ['totalStaked', 'rewards']) {
+          changed = false;
+          assert.equal((await request(path)).status, 503, path);
+          assert.equal(changed, true);
+        }
+      });
+
+      await sub.test('invalid unconfirmed logs cannot silently change portfolio totals', async child => {
+        for (const badLog of [
+          {...pending[0], removed: true},
+          {...pending[0], blockNumber: 236},
+          {...pending[0], blockNumber: 301},
+          {...pending[0], address: profile.legacyStakingProxy},
+          event('Staked', [indexed, unit, recent], 237),
+        ]) {
+          const invalid = child.mock.method(provider, 'getLogs', async () => [badLog]);
+          assert.equal((await request('totalStaked')).status, 503);
+          invalid.mock.restore();
+        }
+      });
     });
     const originalDigest=config.GOVERNANCE_FIXTURE_MANIFEST_HASH;
     config.GOVERNANCE_FIXTURE_MANIFEST_HASH='0'.repeat(64);

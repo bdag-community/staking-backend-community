@@ -1,5 +1,6 @@
 import { ethers } from "ethers";
 import config from "../config/app.config";
+import { readMainnetPrincipal, verifyPositionHead } from './mainnet-positions';
 import {requireMainnetIndexReady} from './indexing-status';
 import stakingRepository from "../repositories/staking.repository";
 import blockchainService from "./blockchain.service";
@@ -33,12 +34,6 @@ async function readPoolList<T, R>(pools: T[], read: (pool: T) => Promise<R>): Pr
 }
 
 class StakingService {
-  private getRejectedReasons(results: PromiseSettledResult<any>[]): string[] {
-    return results
-      .filter((res): res is PromiseRejectedResult => res.status === "rejected")
-      .map((res) => res.reason?.message || String(res.reason));
-  }
-
   public async getPoolTotalStaked(poolAddress: string): Promise<string> {
     try {
       const totalStaked = await blockchainService.getPoolTotalStaked(
@@ -59,95 +54,58 @@ class StakingService {
     stakerAddress: string
   ): Promise<StakerTotalStakedResponse> {
     try {
-      await requireMainnetIndexReady();
-      const allPools = await stakingRepository.getAllPools();
-      const poolAddresses = allPools.map((p) => p.address);
-      const claimedTotals = await stakingRepository.getClaimedTotals(
-        stakerAddress
-      );
-
-      if (!poolAddresses || poolAddresses.length === 0) {
-        return {
-          totalStaked: "0",
-          weeklyEarnings: "0",
-          totalClaimedAmount: ethers.formatEther(
-            BigInt(claimedTotals.totalClaimedRaw)
-          ),
-          rewardsClaimed: ethers.formatEther(
-            BigInt(claimedTotals.rewardsClaimedRaw)
-          ),
-          stakedFundsReclaimed: ethers.formatEther(
-            BigInt(claimedTotals.stakedFundsReclaimedRaw)
-          ),
-          totalUnbonding: "0",
-          pools: [],
-        };
-      }
-
-      const [pooladdress, unbondingRequests] = await Promise.all([
-        this.getPoolAddresses({ addresses: poolAddresses }),
-        blockchainService.getUnbondingRequests(stakerAddress),
+      const snapshot = Number(config.NETWORK_ID) === 1404
+        ? await readMainnetPrincipal(stakerAddress) : null;
+      const [claimedTotals, unbondingRequests, positions] = await Promise.all([
+        stakingRepository.getClaimedTotals(stakerAddress),
+        blockchainService.getUnbondingRequests(stakerAddress, snapshot?.headBlock),
+        snapshot?.positions ?? stakingRepository.getAllPools().then(pools =>
+          readPoolList(pools, async ({ address }) => ({
+            poolAddress: address,
+            amount: await blockchainService.getPoolStakerAmount(address, stakerAddress),
+          })),
+        ),
       ]);
 
-      const detailsResults = await Promise.allSettled(
-        pooladdress?.pool?.map(async (pool) => {
-          const amount = await blockchainService.getPoolStakerAmount(
-            pool.poolAddress,
-            stakerAddress
-          );
-
-          const amountEther = ethers.formatEther(amount);
-          let weeklyEarnings = "0";
-
-          if (amount > 0n && ethers.parseEther(pool.apy.totalStaked) > 0n) {
-            const poolTotalStaked = ethers.parseEther(pool.apy.totalStaked);
-            const poolWeeklyYield = ethers.parseEther(pool.apy.weeklyYield);
-            const earnings = (amount * poolWeeklyYield) / poolTotalStaked;
-            weeklyEarnings = ethers.formatEther(earnings);
-          }
-
-          const poolUnbonding = unbondingRequests
-            .filter(
-              (r) =>
-                r.pool.toLowerCase() === pool.poolAddress.toLowerCase() &&
-                !r.isClaimed
-            )
-            .reduce((acc: bigint, r: any) => acc + BigInt(r.amount), 0n);
-
-          return {
-            poolAddress: pool.poolAddress,
-            amount: amountEther,
-            weeklyEarnings,
-            unbondingAmount: ethers.formatEther(poolUnbonding),
-          };
-        })
-      );
-
-      const details: StakerPoolDetail[] =
-        detailsResults
-          .filter(
-            (res): res is PromiseFulfilledResult<any> =>
-              res.status === "fulfilled"
-          )
-          .map((res: any) => res.value);
-
-      const failedReads = this.getRejectedReasons(detailsResults);
-      if (failedReads.length > 0) {
-        logger.error("Failed to fetch complete staker balances", {
-          stakerAddress,
-          failures: failedReads,
-        });
-        throw new AppError(
-          "Unable to fetch complete staking balances. Please try again shortly.",
-          503
-        );
+      // Pending withdrawals can outlive the entire principal in a pool.
+      const pending = new Map<string, bigint>();
+      for (const request of unbondingRequests) {
+        if (request.isClaimed) continue;
+        const pool = request.pool.toLowerCase();
+        pending.set(pool, (pending.get(pool) ?? 0n) + BigInt(request.amount));
       }
 
-      const activePools = details.filter(
-        (d) =>
-          BigInt(ethers.parseEther(d.amount)) > 0n ||
-          BigInt(ethers.parseEther(d.unbondingAmount || "0")) > 0n
-      );
+      const active = positions.filter(position => position.amount > 0n);
+      const details: StakerPoolDetail[] = [];
+      if (active.length) {
+        const [block, tally, split] = await Promise.all([
+          snapshot ? blockchainService.getProvider().getBlock(snapshot.headBlock) : blockchainService.getLatestBlock(),
+          apyService.getGlobalTally(),
+          apyService.getMinerSplit(),
+        ]);
+        if (!block) throw new Error("Missing staking block");
+        const rows = await readPoolList(active, async ({ poolAddress, amount }) => {
+          const apy = await apyService.calculateApy(poolAddress, block, tally, split);
+          const poolTotal = ethers.parseEther(apy.totalStaked);
+          const earnings = poolTotal > 0n ? amount * ethers.parseEther(apy.weeklyYield) / poolTotal : 0n;
+          const pool = poolAddress.toLowerCase();
+          const unbonding = pending.get(pool) ?? 0n;
+          pending.delete(pool);
+          return {
+            poolAddress,
+            amount: ethers.formatEther(amount),
+            weeklyEarnings: ethers.formatEther(earnings),
+            unbondingAmount: ethers.formatEther(unbonding),
+          };
+        });
+        details.push(...rows);
+      }
+      for (const [poolAddress, amount] of pending) {
+        if (amount > 0n) details.push({
+          poolAddress, amount: "0.0", weeklyEarnings: "0", unbondingAmount: ethers.formatEther(amount),
+        });
+      }
+      if (snapshot) await verifyPositionHead(snapshot);
 
       const totalValue = details.reduce(
         (acc, d) => acc + ethers.parseEther(d.amount),
@@ -177,14 +135,15 @@ class StakingService {
           BigInt(claimedTotals.stakedFundsReclaimedRaw)
         ),
         totalUnbonding: ethers.formatEther(totalUnbonding),
-        pools: activePools,
+        pools: details,
       };
     } catch (error: any) {
       logger.error("Error fetching total staked amount across pools", {
         error: error.message,
         stack: error.stack,
       });
-      throw error;
+      if (error instanceof AppError) throw error;
+      throw new AppError("Unable to fetch complete staking balances. Please try again shortly.", 503);
     }
   }
 
@@ -584,55 +543,21 @@ class StakingService {
   }
   public async getUserRewardsAcrossPools(address: string) {
     try {
-      const userPools = await stakingRepository.findUniquePoolsByStaker(
-        address
+      const snapshot = Number(config.NETWORK_ID) === 1404
+        ? await readMainnetPrincipal(address) : null;
+      const positions = snapshot?.positions ?? await readPoolList(
+        await stakingRepository.findUniquePoolsByStaker(address),
+        async poolAddress => ({
+          poolAddress,
+          amount: await blockchainService.getPoolStakerAmount(poolAddress, address),
+        }),
       );
-
-      if (!userPools || userPools.length === 0) {
-        return {
-          totalPendingRewards: "0",
-          pools: [],
-        };
-      }
-
-      const { pool: uniquePoolsWithActivity } = await this.getPoolAddresses({
-        addresses: userPools,
+      // Reward reads need the actual contract yield, never the projected APY.
+      const pools = await readPoolList(positions.filter(row => row.amount > 0n), async ({ poolAddress, amount }) => {
+        const reward = await blockchainService.getPoolStakerYield(poolAddress, address, snapshot?.headBlock);
+        return { poolAddress, pendingReward: ethers.formatEther(reward), stakedAmount: ethers.formatEther(amount) };
       });
-      const rewardsResults = await Promise.allSettled(
-        uniquePoolsWithActivity.map(async (item) => {
-          const poolAddr = item.poolAddress;
-          const [stakerYield, stakedAmount] = await Promise.all([
-            blockchainService.getPoolStakerYield(poolAddr, address),
-            blockchainService.getPoolStakerAmount(poolAddr, address),
-          ]);
-
-          return {
-            poolAddress: poolAddr,
-            pendingReward: ethers.formatEther(stakerYield),
-            stakedAmount: ethers.formatEther(stakedAmount),
-          };
-        })
-      );
-
-      const failedReads = this.getRejectedReasons(rewardsResults);
-      if (failedReads.length > 0) {
-        logger.error("Failed to fetch complete user rewards", {
-          stakerAddress: address,
-          failures: failedReads,
-        });
-        throw new AppError(
-          "Unable to fetch complete staking rewards. Please try again shortly.",
-          503
-        );
-      }
-
-      const pools = rewardsResults
-        .filter(
-          (res): res is PromiseFulfilledResult<any> =>
-            res.status === "fulfilled" &&
-            BigInt(ethers.parseEther(res.value.stakedAmount)) > 0n
-        )
-        .map((res: any) => res.value);
+      if (snapshot) await verifyPositionHead(snapshot);
 
       const totalPendingRewards = pools.reduce(
         (acc, p) => acc + ethers.parseEther(p.pendingReward),
@@ -648,7 +573,8 @@ class StakingService {
         error: error.message,
         stack: error.stack,
       });
-      throw error;
+      if (error instanceof AppError) throw error;
+      throw new AppError("Unable to fetch complete staking rewards. Please try again shortly.", 503);
     }
   }
 

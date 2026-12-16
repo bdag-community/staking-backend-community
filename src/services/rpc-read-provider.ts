@@ -44,3 +44,43 @@ export class RpcReadProvider extends ethers.JsonRpcProvider {
     return tracked;
   }
 }
+
+// Only the Mainnet API uses this transport. Keep the indexer, historical
+// backfills and wallet broadcasts on their existing, separate providers.
+export class MainnetApiReadProvider extends RpcReadProvider {
+  private active = 0;
+
+  constructor(url: string) {
+    const connection = new ethers.FetchRequest(url);
+    // The service owns retries. Do not let an SDK retry loop outlive the
+    // 12-second contract deadline and race the next attempt indefinitely.
+    connection.timeout = 10_000;
+    connection.setThrottleParams({ maxAttempts: 1 });
+    super(connection, 1404, { staticNetwork: true, batchMaxCount: 8, batchStallTime: 12 });
+  }
+
+  override async send(method: string, params: Array<any> | Record<string, any>) {
+    if (!READS.has(method)) throw new Error('Mainnet API transport permits only reads');
+    return super.send(method, params);
+  }
+
+  override async _send(payload: ethers.JsonRpcPayload | ethers.JsonRpcPayload[]) {
+    const rows = Array.isArray(payload) ? payload : [payload];
+    const ids = new Set(rows.map(row => row.id));
+    if (rows.length > 8 || ids.size !== rows.length || rows.some(row => !READS.has(row.method))) {
+      throw new Error('Invalid Mainnet API read batch');
+    }
+    // Reserve headroom on the 20-request gateway for other API consumers.
+    if (this.active >= 10) throw new Error('Mainnet API reads are busy');
+    this.active++;
+    try {
+      const result = await super._send(payload);
+      if (result.length !== rows.length || result.some(row => !row || !ids.delete(row.id))) {
+        throw new Error('Invalid Mainnet API response IDs');
+      }
+      return result;
+    } finally {
+      this.active--;
+    }
+  }
+}
