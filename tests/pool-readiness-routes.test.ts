@@ -291,6 +291,149 @@ test('real pool routes fail closed on incomplete Mainnet indexing while direct c
         assert.deepEqual(rewards.pools.map(row => row.poolAddress).sort(), [recent, moved]);
       });
 
+      const portfolio = () => fetch(base + '/portfolio/' + wallet);
+      await sub.test('one portfolio response uses one head and one pass over candidate pools', async child => {
+        const lastCount = logs.mock.callCount();
+        const before = principal.mock.callCount();
+        const beforeYield = yields.mock.callCount();
+        const beforeEstimates = estimates.mock.callCount();
+        const originalGet = provider.getBlock;
+        const calls = child.mock.method(provider, 'getBlock', originalGet);
+        const claimsRead = child.mock.method(repository, 'getClaimedTotals', async () => claims);
+        const historyRead = child.mock.method(repository, 'getUserRecentActivity', async () =>
+          Array.from({ length: 11 }, (_, i) => ({
+            stakerAddress: wallet, blockNumber: 235 - i, logIndex: 0,
+            stakedBalanceAfterRaw: String(unit), indexedBlockHash: null,
+          })),
+        );
+        child.mock.method(blockchain, 'getNativeBalance', async () => 4n * unit);
+        const response = await portfolio();
+        assert.equal(response.status, 200);
+        assert.match(response.headers.get('cache-control') ?? '', /private, no-store/);
+        const { data } = await response.json();
+        assert.equal(data.chainId, 1404);
+        assert.equal(data.address, wallet);
+        assert.equal(data.blockNumber, 300);
+        assert.equal(data.blockHash, hash);
+        assert.equal(data.indexedThroughBlock, 236);
+        assert.ok(Number.isFinite(Date.parse(data.observedAt)));
+        assert.equal(data.balances.totalStaked, '5.0');
+        assert.equal(data.balances.totalClaimedAmount, '4.0');
+        assert.equal(data.balances.totalUnbonding, '5.0');
+        assert.equal(data.balances.weeklyEarnings, '0.5');
+        assert.equal(data.rewards.totalPendingRewards, '1.0');
+        assert.equal(data.history.activities.length, 10);
+        assert.equal(data.history.activities[0].balanceAfter, '4.0');
+        assert.equal(data.history.nextCursor, '226_0');
+        assert.equal(calls.mock.calls.filter(c => c.arguments[0] === 'latest').length, 1);
+        assert.equal(logs.mock.callCount() - lastCount, 1);
+        assert.equal(principal.mock.callCount() - before, 5);
+        assert.equal(yields.mock.callCount() - beforeYield, 2);
+        assert.deepEqual(claimsRead.mock.calls[0].arguments, [wallet, 236]);
+        assert.deepEqual(historyRead.mock.calls[0].arguments, [wallet, 11, null, 236]);
+        assert.deepEqual(unbonding.mock.calls.at(-1)?.arguments, [wallet, 300]);
+        for (const c of estimates.mock.calls.slice(beforeEstimates)) assert.equal(c.arguments[4], 300);
+        for (const c of yields.mock.calls.slice(beforeYield)) assert.equal(c.arguments[2], 300);
+      });
+
+      await sub.test('readiness checks overlap and single-call pool reads fit one eight-item batch', async child => {
+        const getBlock = provider.getBlock;
+        let boundaryStarted = false, overlapped = false;
+        child.mock.method(provider, 'getBlock', async (block: number | string) => {
+          if (block === 236) boundaryStarted = true;
+          if (block === 0) {
+            await setImmediate();
+            overlapped = boundaryStarted;
+          }
+          return getBlock(block);
+        });
+        child.mock.method(repository, 'getUserRecentActivity', async () => []);
+        child.mock.method(governanceRepository, 'stakingSourcePools', async () => ({
+          blockNumber: 236, blockHash: hash, pools: directory.slice(0, 9).map(row => row.address),
+        }));
+        const record = () => {
+          let peak = 0, running = 0;
+          return {
+            peak: () => peak,
+            call: async () => {
+              peak = Math.max(peak, ++running);
+              await setImmediate();
+              --running;
+              return unit;
+            },
+          };
+        };
+        const amounts = record(), pendingRewards = record();
+        child.mock.method(blockchain, 'getPoolStakerAmount', amounts.call);
+        child.mock.method(blockchain, 'getPoolStakerYield', pendingRewards.call);
+        const view = await staking.getPortfolio(wallet);
+        assert.equal(view.balances.totalStaked, '10.0');
+        assert.equal(view.rewards.totalPendingRewards, '10.0');
+        assert.ok(overlapped, 'identity lookup was serialized with the boundary lookup');
+        assert.equal(amounts.peak(), 8);
+        assert.equal(pendingRewards.peak(), 8);
+      });
+
+      await sub.test('late activity is unavailable without holding back verified balances', {timeout: 4_000}, async child => {
+        child.mock.method(repository, 'getUserRecentActivity', () => new Promise(() => {}));
+        const result = await staking.getPortfolio(wallet);
+        assert.equal(result.history, null);
+        assert.equal(result.balances.totalStaked, '5.0');
+      });
+
+      await sub.test('the combined endpoint is Mainnet only', async child => {
+        child.mock.method(repository, 'getUserRecentActivity', async () => []);
+        const chain = config.NETWORK_ID;
+        try {
+          config.NETWORK_ID = '1043';
+          assert.equal((await portfolio()).status, 404);
+        } finally { config.NETWORK_ID = chain; }
+      });
+
+      await sub.test('malformed wallets and query parameters never trigger position reads', async () => {
+        const count = sources.mock.callCount();
+        for (const suffix of ['bad', wallet + '?limit=900', wallet + '?cursor=1_0', wallet.slice(2)]) {
+          const response = await fetch(base + '/portfolio/' + suffix);
+          assert.equal(response.status, 400);
+          assert.match(response.headers.get('cache-control') ?? '', /no-store/);
+        }
+        assert.equal(sources.mock.callCount(), count);
+      });
+
+      await sub.test('incomplete indexes and interrupted reads fail closed without leaking or caching errors', async child => {
+        ready = false;
+        try { assert.equal((await portfolio()).status, 503); }
+        finally { ready = true; }
+        child.mock.method(repository, 'getUserRecentActivity', async () => { throw Error('private db'); });
+        let failing = true;
+        child.mock.method(blockchain, 'getPoolStakerYield', async () => {
+          if (failing) throw Error('private node');
+          return unit;
+        });
+        const failure = await portfolio();
+        assert.equal(failure.status, 503);
+        assert.doesNotMatch(await failure.text(), /private node|private db/);
+        failing = false;
+        const { data } = await (await portfolio()).json();
+        assert.equal(data.rewards.totalPendingRewards, '2.0');
+        assert.equal(data.history, null);
+        assert.equal(data.balances.totalStaked, '5.0');
+      });
+
+      await sub.test('a changed head after reward calculation invalidates the whole response', async child => {
+        let changed = false;
+        child.mock.method(repository, 'getUserRecentActivity', async () => []);
+        child.mock.method(blockchain, 'getPoolStakerYield', async () => { changed = true; return unit; });
+        const send = provider.send;
+        child.mock.method(provider, 'send', async (method:string, args:unknown[]) =>
+          changed && method === 'eth_getBlockByNumber' && args[0] === '0x12c'
+            ? {number: args[0], hash: '0x' + 'ff'.repeat(32)} : send(method, args));
+        const response = await portfolio();
+        assert.equal(changed, true);
+        assert.equal(response.status, 503);
+        assert.equal((await response.json()).data, undefined);
+      });
+
       await sub.test('rewards need no APY and a fresh wallet read includes miner self-stake', async child => {
         child.mock.method(apy, 'calculateApy', async () => { throw Error('unnecessary APY read'); });
         child.mock.method(provider, 'getLogs', async () => []);

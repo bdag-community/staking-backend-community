@@ -69,6 +69,13 @@ test('census pins the newest indexed canonical confirmed block, skips future del
     assert.equal(history[0].indexedBlockHash, hash('8'));
     const missingHeader = await activity.getUserRecentActivity(migrated, 10);
     assert.equal(missingHeader[0].indexedBlockHash, null);
+    // A later indexer commit must not leak newer events into this snapshot.
+    assert.deepEqual(await activity.getUserRecentActivity(migrated, 10, undefined, 82), []);
+    assert.equal((await activity.getUserRecentActivity(migrated, 10, undefined, 83)).length, 1);
+    await StakingActivity.create({ txHash: hash('k'), logIndex: 0, blockNumber: 92, timestamp: new Date(0),
+      eventType: 'StakeClaimed', stakerAddress: migrated, poolAddress: oldPool, amount: '4', rawAmount: '4', contractVersion: 'v4' });
+    assert.equal((await activity.getClaimedTotals(migrated, 91)).totalClaimedRaw, '0');
+    assert.equal((await activity.getClaimedTotals(migrated, 92)).totalClaimedRaw, '4');
     const sources = new GovernanceRepository();
     assert.deepEqual(await sources.stakingSourcePools(migrated, 82), {blockNumber:82, blockHash:hash('8'), pools:[]});
     assert.deepEqual((await sources.stakingSourcePools(migrated)).pools, [oldPool, destinationPool]);
