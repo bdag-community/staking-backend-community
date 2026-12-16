@@ -68,21 +68,56 @@ export async function persistCanonicalRange(range: CanonicalRange): Promise<void
       });
     }
     for (const projection of range.projections) await applyProjection(projection, transaction);
-    for (const pool of range.pools) await updatePool(pool, transaction);
-    for (const block of range.blocks) {
-      await IndexedBlock.upsert({ blockNumber: block.number, blockHash: block.hash.toLowerCase(), parentHash: block.parentHash.toLowerCase(), timestamp: block.timestamp, miner: block.miner?.toLowerCase() ?? null }, { transaction });
-    }
+    for (const pool of poolBounds(range.pools)) await updatePool(pool, transaction);
+    await IndexedBlock.bulkCreate(range.blocks.map(block => ({
+      blockNumber: block.number,
+      blockHash: block.hash.toLowerCase(),
+      parentHash: block.parentHash.toLowerCase(),
+      timestamp: block.timestamp,
+      miner: block.miner?.toLowerCase() ?? null,
+    })), {
+      transaction,
+      conflictAttributes: ["blockNumber"],
+      updateOnDuplicate: ["blockHash", "parentHash", "timestamp", "miner", "updatedAt"],
+      returning: false,
+    });
     await IndexerState.upsert({ key: "last_indexed_block", lastBlock: range.watermark }, { transaction });
   });
 }
 
-async function updatePool(pool: CanonicalRange["pools"][number], transaction: Transaction): Promise<void> {
-  const address = pool.address.toLowerCase();
+interface PoolBounds {
+  address: string;
+  firstSeenBlock: number;
+  lastSeenBlock: number;
+  lastSeenTimestamp: number;
+}
+
+// Lock each pool only once. The timestamp follows the highest block, even when block times tie or regress.
+function poolBounds(pools: CanonicalRange["pools"]) {
+  const byAddress = new Map<string, PoolBounds>();
+  for (const { address: raw, blockNumber, timestamp } of pools) {
+    const address = raw.toLowerCase();
+    const pool = byAddress.get(address);
+    if (!pool) {
+      byAddress.set(address, { address, firstSeenBlock: blockNumber, lastSeenBlock: blockNumber, lastSeenTimestamp: timestamp });
+      continue;
+    }
+    pool.firstSeenBlock = Math.min(pool.firstSeenBlock, blockNumber);
+    if (pool.lastSeenBlock < blockNumber) {
+      pool.lastSeenBlock = blockNumber;
+      pool.lastSeenTimestamp = timestamp;
+    }
+  }
+  return byAddress.values();
+}
+
+async function updatePool(pool: PoolBounds, transaction: Transaction): Promise<void> {
+  const { address, lastSeenBlock, lastSeenTimestamp } = pool;
   const record = await PoolAddress.findByPk(address, { transaction, lock: transaction.LOCK.UPDATE });
   if (!record) {
-    await PoolAddress.create({ address, firstSeenBlock: pool.blockNumber, lastSeenBlock: pool.blockNumber, lastSeenTimestamp: pool.timestamp, status: PoolStatus.ACTIVE } as any, { transaction });
-  } else if (record.lastSeenBlock < pool.blockNumber) {
-    await record.update({ lastSeenBlock: pool.blockNumber, lastSeenTimestamp: pool.timestamp, status: PoolStatus.ACTIVE }, { transaction });
+    await PoolAddress.create({ ...pool, status: PoolStatus.ACTIVE }, { transaction });
+  } else if (record.lastSeenBlock < lastSeenBlock) {
+    await record.update({ lastSeenBlock, lastSeenTimestamp, status: PoolStatus.ACTIVE }, { transaction });
   }
 }
 
