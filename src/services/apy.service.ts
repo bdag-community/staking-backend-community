@@ -73,7 +73,7 @@ class ApyService {
 
   public async calculateApy(
     poolAddr: string,
-    cachedBlock?: ethers.Block | null,
+    cachedBlock?: Pick<ethers.Block, 'number'> | null,
     cachedGlobalTally?: GlobalTally,
     cachedMinerSplit?: bigint,
     blockTag?: number,

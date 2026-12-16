@@ -132,6 +132,16 @@ class StakingService {
   }
 
   private async readBalances(stakerAddress: string, snapshot: PositionRead | null): Promise<StakerTotalStakedResponse> {
+    const projectionInputs = () => Promise.all([
+      apyService.getGlobalTally(snapshot?.headBlock),
+      apyService.getMinerSplit(snapshot?.headBlock),
+    ]);
+    // A wallet with indexed pools probably needs projections. Overlap the two
+    // shared inputs with principal discovery. An exited wallet must still see
+    // withdrawals if the projection failed, and a new wallet needs no prefetch.
+    const early = snapshot?.sources
+      .then(({ pools }) => pools.length ? projectionInputs() : null)
+      .then(value => ({ value }), error => ({ error }));
     const [claimedTotals, unbondingRequests, positions] = await Promise.all([
       stakingRepository.getClaimedTotals(stakerAddress, snapshot?.indexedThroughBlock),
       blockchainService.getUnbondingRequests(stakerAddress, snapshot?.headBlock),
@@ -154,13 +164,14 @@ class StakingService {
     const active = positions.filter(position => position.amount > 0n);
     const details: StakerPoolDetail[] = [];
     if (active.length) {
-      const [block, tally, split] = await Promise.all([
-        snapshot ? blockchainService.getProvider().getBlock(snapshot.headBlock) : blockchainService.getLatestBlock(),
-        apyService.getGlobalTally(snapshot?.headBlock),
-        apyService.getMinerSplit(snapshot?.headBlock),
+      const prepared = await early;
+      if (prepared && "error" in prepared) throw prepared.error;
+      const [block, [tally, split]] = await Promise.all([
+        snapshot ? { number: snapshot.headBlock } : blockchainService.getLatestBlock(),
+        prepared?.value ?? projectionInputs(),
       ]);
       if (!block) throw new Error("Missing staking block");
-      const rows = await readPoolList(active, async ({ poolAddress, amount }) => {
+      const project = async ({ poolAddress, amount }: (typeof active)[number]) => {
         const apy = await apyService.calculateApy(poolAddress, block, tally, split, snapshot?.headBlock);
         const poolTotal = ethers.parseEther(apy.totalStaked);
         const earnings = poolTotal > 0n ? amount * ethers.parseEther(apy.weeklyYield) / poolTotal : 0n;
@@ -173,7 +184,12 @@ class StakingService {
           weeklyEarnings: ethers.formatEther(earnings),
           unbondingAmount: ethers.formatEther(unbonding),
         };
-      });
+      };
+      // Pinned projections use at most four calls per pool. The transport
+      // splits them into eight-item batches and limits concurrent requests.
+      const rows = snapshot
+        ? await mapBounded(active, POSITION_BATCH_SIZE, project)
+        : await readPoolList(active, project);
       details.push(...rows);
     }
     for (const [poolAddress, amount] of pending) {
