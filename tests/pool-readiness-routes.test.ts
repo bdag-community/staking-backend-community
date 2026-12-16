@@ -363,15 +363,113 @@ test('real pool routes fail closed on incomplete Mainnet indexing while direct c
             },
           };
         };
-        const amounts = record(), pendingRewards = record();
+        const amounts = record(), pendingRewards = record(), projections = record();
         child.mock.method(blockchain, 'getPoolStakerAmount', amounts.call);
         child.mock.method(blockchain, 'getPoolStakerYield', pendingRewards.call);
+        child.mock.method(apy, 'calculateApy', async () => {
+          await projections.call();
+          return {totalStaked: '100', weeklyYield: '10'};
+        });
         const view = await staking.getPortfolio(wallet);
         assert.equal(view.balances.totalStaked, '10.0');
         assert.equal(view.rewards.totalPendingRewards, '10.0');
         assert.ok(overlapped, 'identity lookup was serialized with the boundary lookup');
         assert.equal(amounts.peak(), 8);
         assert.equal(pendingRewards.peak(), 8);
+        assert.equal(projections.peak(), 8);
+      });
+
+      await sub.test('one bounded principal batch overlaps discovery without trusting unverified events', async child => {
+        const candidates = directory.slice(4, 13).map(row => row.address);
+        const reads: string[] = [];
+        let duringDiscovery: string[] = [];
+        child.mock.method(governanceRepository, 'stakingSourcePools', async () => ({
+          blockNumber: 236, blockHash: hash, pools: candidates,
+        }));
+        child.mock.method(provider, 'getLogs', async () => {
+          await setImmediate();
+          duringDiscovery = [...reads];
+          return [event('Redelegated', [wallet, unit, candidates[0], moved], 300)];
+        });
+        child.mock.method(blockchain, 'getPoolStakerAmount', async (pool: string, user: string, at: number) => {
+          assert.equal(user, wallet);
+          assert.equal(at, 300);
+          reads.push(pool);
+          return unit;
+        });
+        const total = await staking.getStakerTotalStaked(wallet);
+        assert.deepEqual(duringDiscovery, candidates.slice(0, 8));
+        assert.deepEqual(reads.sort(), [...candidates, moved, wallet].sort());
+        // Both sides of the same event sort by descending address.
+        assert.deepEqual(total.pools.filter(p => p.amount !== '0.0').map(p => p.poolAddress),
+          [candidates[0], moved, ...candidates.slice(1), wallet]);
+      });
+
+      await sub.test('seven active pools start projections together at the verified height', async child => {
+        const candidates = directory.slice(4, 11).map(row => row.address);
+        child.mock.method(governanceRepository, 'stakingSourcePools', async () => ({
+          blockNumber: 236, blockHash: hash, pools: candidates,
+        }));
+        child.mock.method(provider, 'getLogs', async () => []);
+        child.mock.method(blockchain, 'getPoolStakerAmount', async (address: string) => address === wallet ? 0n : unit);
+        const blocks = child.mock.method(provider, 'getBlock', provider.getBlock);
+        let peak = 0, active = 0;
+        child.mock.method(apy, 'calculateApy', async (_pool: string, block: {number: number}) => {
+          assert.equal(block.number, 300);
+          peak = Math.max(peak, ++active);
+          await setImmediate();
+          --active;
+          return {totalStaked: '100', weeklyYield: '10'};
+        });
+        const total = await staking.getStakerTotalStaked(wallet);
+        assert.equal(peak, 7);
+        assert.equal(blocks.mock.calls.filter(c => c.arguments[0] === 300).length, 1);
+        assert.equal(total.totalStaked, '7.0');
+        assert.equal(total.weeklyEarnings, '0.7');
+      });
+
+      await sub.test('shared projection reads overlap known pools and stay optional for empty positions', async child => {
+        child.mock.method(repository, 'getUserRecentActivity', async () => []);
+        let funded = true, overlap = false, haveIndex = true;
+        const tally = child.mock.method(apy, 'getGlobalTally', async (height: number) => {
+          assert.equal(height, 300);
+          if (!funded) throw Error('unavailable tally');
+          return {currentBaseHash: hash, lastBaseHash: hash};
+        });
+        const split = child.mock.method(apy, 'getMinerSplit', async () => 70n);
+        child.mock.method(governanceRepository, 'stakingSourcePools', async () => ({
+          blockNumber: 236, blockHash: hash, pools: haveIndex ? [indexed] : [],
+        }));
+        child.mock.method(provider, 'getLogs', async () =>
+          !haveIndex && funded ? [event('Staked', [wallet, unit, indexed], 300)] : []);
+        child.mock.method(blockchain, 'getPoolStakerAmount', async (pool: string) => {
+          await setImmediate();
+          overlap = tally.mock.callCount() === 1 && split.mock.callCount() === 1;
+          return funded && pool === indexed ? unit : 0n;
+        });
+        assert.equal((await staking.getPortfolio(wallet)).balances.totalStaked, '1.0');
+        assert.ok(overlap, 'tally and split waited for principal');
+        assert.equal(tally.mock.callCount(), 1);
+        assert.deepEqual(split.mock.calls[0].arguments, [300]);
+        funded = false;
+        assert.equal((await staking.getPortfolio(wallet)).balances.totalStaked, '0.0');
+        haveIndex = false;
+        const before = tally.mock.callCount();
+        assert.equal((await staking.getPortfolio(wallet)).balances.totalStaked, '0.0');
+        assert.equal(tally.mock.callCount(), before);
+        funded = true;
+        const first = await staking.getPortfolio(wallet);
+        assert.equal(first.balances.totalStaked, '1.0');
+        assert.equal(first.balances.weeklyEarnings, '0.1');
+        assert.equal(tally.mock.callCount(), before + 1);
+      });
+
+      await sub.test('an active portfolio fails closed if the early projection read fails', async child => {
+        child.mock.method(repository, 'getUserRecentActivity', async () => []);
+        child.mock.method(apy, 'getGlobalTally', async () => { throw Error('private tally error'); });
+        const response = await portfolio();
+        assert.equal(response.status, 503);
+        assert.doesNotMatch(await response.text(), /private tally error/);
       });
 
       await sub.test('late activity is unavailable without holding back verified balances', {timeout: 4_000}, async child => {
