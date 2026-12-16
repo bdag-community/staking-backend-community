@@ -35,7 +35,10 @@ const initDB = async (): Promise<void> => {
 
     // Sync models
     logger.info("Syncing database models...");
-    await sequelize.sync({ alter: true });
+    // Mainnet uses explicit migrations for existing tables. Re-running ALTER
+    // at startup adds another unique index for the registration nonce on
+    // every API or worker restart, eventually exhausting Postgres locks.
+    await sequelize.sync({ alter: Number(config.NETWORK_ID) !== 1404 });
     logger.info("Database models synced successfully.");
   } catch (error) {
     logger.error("Database initialization failed:", error);
