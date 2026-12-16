@@ -17,6 +17,10 @@ Use exact decimal arithmetic for BDAG amounts. A position can appear before its 
 
 Only concurrent calls for the same wallet, head hash and indexed height can share a portfolio computation. Each request checks network identity, index coverage and the chain head. The server retains no completed current balances for reuse. Historical wallet balances can reuse the existing short-lived cache keyed by wallet and canonical block.
 
+The first eight known pool balances can load while the server verifies the index boundary and checks recent events. The server validates those events before querying any newly discovered pools and preserves the most recent activity order. It discards the response if the boundary or final head hash changes.
+
+For wallets with indexed pools, the server reads the reward tally and miner split at the same height during discovery. A first deposit that appears only in recent events triggers these reads on demand. An empty or fully exited position can still show withdrawals if projection inputs are unavailable. Active positions require complete inputs. Up to eight pools can calculate projections concurrently within the existing RPC transport limits.
+
 ## Handling errors
 
 - HTTP 400 indicates an invalid wallet or query string. Other networks return HTTP 404 for a valid wallet.

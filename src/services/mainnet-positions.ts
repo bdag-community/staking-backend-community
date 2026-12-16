@@ -19,7 +19,11 @@ export type PositionBlock = {
   indexedThroughBlock: number;
   observedAt: string;
 };
-const inFlight = createReadSingleFlight<Awaited<ReturnType<typeof loadPrincipal>>>(
+type Sources = Awaited<ReturnType<typeof loadSources>>;
+const sourceReads = createReadSingleFlight<Sources>(
+  12, 'Portfolio reads are busy. Please retry shortly.',
+);
+const principalReads = createReadSingleFlight<Awaited<ReturnType<typeof loadPrincipal>>>(
   12, 'Portfolio reads are busy. Please retry shortly.',
 );
 
@@ -37,30 +41,41 @@ export async function verifyPositionHead(snapshot: PositionBlock) {
 // Indexed events identify candidate pools. Bridge the unindexed tail at the
 // verified head so that a new deposit is visible before history catches up.
 // Neither the event amount nor an unconfirmed log is used as a balance.
-async function loadPrincipal(wallet: string, snapshot: PositionBlock) {
+async function loadSources(wallet: string, snapshot: PositionBlock) {
   const throughBlock = snapshot.indexedThroughBlock;
   const indexed = await governanceRepository.stakingSourcePools(wallet, throughBlock);
-  const provider = blockchainService.getProvider();
   const gap = snapshot.headBlock - indexed.blockNumber;
   if (indexed.blockNumber !== throughBlock || !Number.isSafeInteger(gap) || gap < config.INDEXER_CONFIRMATIONS || gap > 256 ||
       indexed.blockNumber < config.INDEXER_START_BLOCK) {
     throw new AppError('The staking index is catching up. Please retry.', 503);
   }
 
+  return indexed;
+}
+
+async function loadPrincipal(wallet: string, snapshot: PositionBlock, indexed: Sources) {
+  const provider = blockchainService.getProvider();
   const address = config.STAKING_CONTRACT_ADDRESS.toLowerCase();
-  const [boundary, logs] = await Promise.all([
+  // Start only the first bounded batch from known pools while the recent
+  // events load. No event-derived address is queried before validation.
+  // Miners may hold principal in their own pool without a deposit event.
+  const known = [...new Set([...indexed.pools, wallet])];
+  const read = async (poolAddress: string) => ({
+    poolAddress,
+    amount: await blockchainService.getPoolStakerAmount(poolAddress, wallet, snapshot.headBlock),
+  });
+  const [boundary, logs, first] = await Promise.all([
     provider.getBlock(indexed.blockNumber),
     provider.getLogs({
       address, fromBlock: indexed.blockNumber + 1, toBlock: snapshot.headBlock,
       topics: [events, ethers.zeroPadValue(wallet, 32)],
     }),
+    Promise.all(known.slice(0, POSITION_BATCH_SIZE).map(read)),
   ]);
   if (boundary?.hash?.toLowerCase() !== indexed.blockHash.toLowerCase()) {
     throw new AppError('The staking index changed during the read. Please retry.', 503);
   }
 
-  // Consensus auto-stakes block rewards in the miner's own pool without
-  // emitting a contract deposit. Always check that position as well.
   const recent = new Map<string, number>();
   for (const log of logs) {
     const event = staking.parseLog(log);
@@ -77,11 +92,10 @@ async function loadPrincipal(wallet: string, snapshot: PositionBlock) {
     }
   }
   const newest = [...recent.keys()].sort((a,b) => recent.get(b)! - recent.get(a)! || b.localeCompare(a));
-  const candidates = new Set([...newest, ...indexed.pools, wallet]);
-  const positions = await mapBounded([...candidates], POSITION_BATCH_SIZE, async poolAddress => ({
-    poolAddress,
-    amount: await blockchainService.getPoolStakerAmount(poolAddress, wallet, snapshot.headBlock),
-  }));
+  // Retain newest-first order even when a pool is in both sources.
+  const candidates = [...new Set([...newest, ...known])];
+  const ready = new Map(first.map(row => [row.poolAddress, row]));
+  const positions = await mapBounded(candidates, POSITION_BATCH_SIZE, async pool => ready.get(pool) ?? read(pool));
   return positions.filter(row => row.amount > 0n);
 }
 
@@ -103,7 +117,11 @@ export async function getPositionBlock(): Promise<PositionBlock> {
 export function startPositionRead(address: string, block: PositionBlock) {
   const wallet = ethers.getAddress(address).toLowerCase();
   const key = [wallet, block.headHash, block.indexedThroughBlock].join(':');
-  return { ...block, positions: inFlight(key, () => loadPrincipal(wallet, block)) };
+  const sources = sourceReads(key, () => loadSources(wallet, block));
+  const positions = sources.then(indexed => principalReads(
+    key + ':' + indexed.blockHash, () => loadPrincipal(wallet, block, indexed),
+  ));
+  return { ...block, sources, positions };
 }
 
 export type PositionRead = ReturnType<typeof startPositionRead>;
