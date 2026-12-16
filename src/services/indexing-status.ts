@@ -35,7 +35,6 @@ async function readIndexingStatus() {
   const options=indexingOptions({chainId,scope:config.INDEXER_HISTORY_SCOPE,fromBlock:config.INDEXER_START_BLOCK,
     confirmations:config.INDEXER_CONFIRMATIONS,batchSize:config.INDEXER_BATCH_SIZE,concurrency:config.INDEXER_BLOCK_CONCURRENCY});
   const release=chainId===1404?await loadEpochRelease(config.GOVERNANCE_FIXTURE_MANIFEST_PATH,config.GOVERNANCE_FIXTURE_MANIFEST_HASH,chainId):null;
-  await verifyNetworkIdentity(provider,chainId,config.EXPECTED_GENESIS_HASH,release?.mainnetProfile);
   const progress=await sequelize.transaction({isolationLevel:Transaction.ISOLATION_LEVELS.REPEATABLE_READ},async transaction=>{
     const state=await IndexerState.findByPk('last_indexed_block',{transaction});
     const indexed=state?await IndexedBlock.findByPk(state.lastBlock,{transaction}):null;
@@ -43,10 +42,13 @@ async function readIndexingStatus() {
     const legacy=await IndexerState.findByPk(legacyCursorKey(config.INDEXER_START_BLOCK),{transaction});
     return {indexed:indexed?{number:indexed.blockNumber,hash:indexed.blockHash}:null,legacy:legacy?.lastBlock??null};
   });
-  await verifyCoverageBoundary(progress.indexed,number=>provider.getBlock(number));
-  // Check the committed watermark first. A missing or mismatched indexed
-  // block must fail immediately. Only the volatile head can be resampled.
-  const head = await provider.getBlock('latest');
+  // The two checks are independent. Do not expose a result until both
+  // have passed. A bad indexed boundary still fails before sampling a tip.
+  const [, head] = await Promise.all([
+    verifyNetworkIdentity(provider, chainId, config.EXPECTED_GENESIS_HASH, release?.mainnetProfile),
+    verifyCoverageBoundary(progress.indexed, number => provider.getBlock(number))
+      .then(() => provider.getBlock('latest')),
+  ]);
   if (!head?.hash) throw new AppError('Canonical head is unavailable', 503);
   if (chainId === 1404 && progress.indexed && progress.indexed.number > head.number - config.INDEXER_CONFIRMATIONS) {
     throw new ChangingHead('Head behind confirmation boundary');

@@ -9,14 +9,12 @@ const BLOCKS_PER_YEAR = 3600n * 24n * 365n;
 const BLOCKS_PER_WEEK = 3600n * 24n * 7n;
 const DEFAULT_MINER_SPLIT = 70n;
 const MINER_SPLIT_CACHE_TTL_MS = 30 * 1000;
+type GlobalTally = { currentBaseHash: string; lastBaseHash: string };
 
 class ApyService {
   private minerSplitCache: { value: bigint; timestamp: number } | null = null;
 
-  public async getGlobalTally(): Promise<{
-    currentBaseHash: string;
-    lastBaseHash: string;
-  }> {
+  public async getGlobalTally(blockTag?: number): Promise<GlobalTally> {
     const slotCurrentTallyBase = ethers.zeroPadValue("0x02", 32);
     const slotLastTallyBase = ethers.zeroPadValue("0x03", 32);
 
@@ -24,10 +22,12 @@ class ApyService {
       blockchainService.getStorage(
         config.CHAIN_TALLY_ADDRESS,
         slotCurrentTallyBase,
+        blockTag,
       ),
       blockchainService.getStorage(
         config.CHAIN_TALLY_ADDRESS,
         slotLastTallyBase,
+        blockTag,
       ),
     ]);
 
@@ -40,9 +40,11 @@ class ApyService {
    * for a short TTL so a batch of APY calculations costs a single RPC read;
    * only non-Mainnet networks may use a fallback after the cache expires.
    */
-  public async getMinerSplit(): Promise<bigint> {
+  public async getMinerSplit(blockTag?: number): Promise<bigint> {
     const now = Date.now();
+    // A pinned portfolio must neither use nor populate the latest-value cache.
     if (
+      blockTag === undefined &&
       this.minerSplitCache &&
       now - this.minerSplitCache.timestamp < MINER_SPLIT_CACHE_TTL_MS
     ) {
@@ -50,14 +52,14 @@ class ApyService {
     }
 
     try {
-      const value = await blockchainService.getMinerSplit();
+      const value = await blockchainService.getMinerSplit(blockTag);
       if (value > 100n) {
         throw new Error(`Unexpected minerSplit value: ${value.toString()}`);
       }
-      this.minerSplitCache = { value, timestamp: now };
+      if (blockTag === undefined) this.minerSplitCache = { value, timestamp: now };
       return value;
     } catch (error: any) {
-      if (Number(config.NETWORK_ID) === 1404) {
+      if (blockTag !== undefined || Number(config.NETWORK_ID) === 1404) {
         throw new AppError("The current mining reward split is unavailable. Please try again shortly.", 503);
       }
       const fallback = this.minerSplitCache?.value ?? DEFAULT_MINER_SPLIT;
@@ -72,26 +74,53 @@ class ApyService {
   public async calculateApy(
     poolAddr: string,
     cachedBlock?: ethers.Block | null,
-    cachedGlobalTally?: { currentBaseHash: string; lastBaseHash: string },
+    cachedGlobalTally?: GlobalTally,
     cachedMinerSplit?: bigint,
+    blockTag?: number,
   ): Promise<ApyResult> {
     try {
+      if (blockTag !== undefined && (!Number.isSafeInteger(blockTag) || blockTag < 0)) {
+        throw new Error("Invalid APY block");
+      }
       const latestBlock =
-        cachedBlock ?? (await blockchainService.getLatestBlock());
+        cachedBlock ?? (await (blockTag === undefined
+          ? blockchainService.getLatestBlock()
+          : blockchainService.getBlock(blockTag)));
       if (!latestBlock) throw new Error("Could not fetch latest block");
+      if (blockTag !== undefined && latestBlock.number !== blockTag) {
+        throw new Error("APY block does not match portfolio block");
+      }
 
       // Constants from Consensus
       const subsidyReductionInterval = config.SUBSIDY_REDUCTION_INTERVAL;
-      const minerSplit = cachedMinerSplit ?? (await this.getMinerSplit());
+      const blocksInEpoch = BigInt(latestBlock.number) % subsidyReductionInterval;
+      const minerSplit = cachedMinerSplit ?? (await this.getMinerSplit(blockTag));
       const stakerSplit = 100n - minerSplit;
 
-      const [poolTotalAssets, poolTotalStaked, globalTally] = await Promise.all(
-        [
-          blockchainService.getPoolTotalAssets(poolAddr),
-          blockchainService.getPoolTotalStaked(poolAddr),
-          cachedGlobalTally ?? this.getGlobalTally(),
-        ],
-      );
+      const readTally = async (base: string): Promise<bigint> => {
+        if (base === ethers.ZeroHash) return 0n;
+        const slot = ethers.solidityPackedKeccak256(
+          ["bytes32", "bytes32"], [ethers.zeroPadValue(poolAddr, 32), base],
+        );
+        const hex = await blockchainService.getStorage(config.CHAIN_TALLY_ADDRESS, slot, blockTag);
+        if (blockTag !== undefined && !hex) throw new Error("Missing APY tally");
+        return ethers.toBigInt(hex || "0x0");
+      };
+      const readTallies = async ({currentBaseHash, lastBaseHash}: GlobalTally): Promise<[bigint, bigint]> => {
+        if (blockTag === undefined) return [await readTally(currentBaseHash), await readTally(lastBaseHash)];
+        return Promise.all([
+          readTally(currentBaseHash),
+          blocksInEpoch < 500n ? readTally(lastBaseHash) : 0n,
+        ]);
+      };
+      // With shared bases, all reads for this pool can leave in one RPC batch.
+      // Outside the first 500 blocks the formula only uses the current tally.
+      const [poolTotalAssets, poolTotalStaked, globalTally, tallies] = await Promise.all([
+        blockchainService.getPoolTotalAssets(poolAddr, blockTag),
+        blockchainService.getPoolTotalStaked(poolAddr, blockTag),
+        cachedGlobalTally ?? this.getGlobalTally(blockTag),
+        blockTag !== undefined && cachedGlobalTally ? readTallies(cachedGlobalTally) : undefined,
+      ]);
 
       if (poolTotalAssets === 0n) {
         return {
@@ -100,43 +129,7 @@ class ApyService {
         };
       }
 
-      const { currentBaseHash, lastBaseHash } = globalTally;
-      const paddedPoolAddr = ethers.zeroPadValue(poolAddr, 32);
-
-      const currentTallySlot = ethers.keccak256(
-        ethers.solidityPacked(
-          ["bytes32", "bytes32"],
-          [paddedPoolAddr, currentBaseHash],
-        ),
-      );
-
-      let currentTallyWei = 0n;
-      if (currentBaseHash !== ethers.ZeroHash) {
-        const hex = await blockchainService.getStorage(
-          config.CHAIN_TALLY_ADDRESS,
-          currentTallySlot,
-        );
-        currentTallyWei = ethers.toBigInt(hex || "0x0");
-      }
-
-      const lastTallySlot = ethers.keccak256(
-        ethers.solidityPacked(
-          ["bytes32", "bytes32"],
-          [paddedPoolAddr, lastBaseHash],
-        ),
-      );
-
-      let lastTallyWei = 0n;
-      if (lastBaseHash !== ethers.ZeroHash) {
-        const hex = await blockchainService.getStorage(
-          config.CHAIN_TALLY_ADDRESS,
-          lastTallySlot,
-        );
-        lastTallyWei = ethers.toBigInt(hex || "0x0");
-      }
-
-      const blocksInEpoch =
-        BigInt(latestBlock.number) % subsidyReductionInterval;
+      const [currentTallyWei, lastTallyWei] = tallies ?? await readTallies(globalTally);
 
       let sampleRewards = currentTallyWei;
       let sampleBlocks = blocksInEpoch;

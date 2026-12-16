@@ -137,6 +137,7 @@ class StakingRepository {
     stakerAddress: string,
     limit: number = 10,
     cursor?: { blockNumber: number; logIndex: number },
+    throughBlock?: number,
   ): Promise<any[]> {
     const table = this.getStakingActivityTableName();
     const cursorClause = cursor
@@ -167,6 +168,7 @@ class StakingRepository {
           )::TEXT AS "stakedBalanceAfterRaw"
         FROM ${table} a
         WHERE a."stakerAddress" = :stakerAddress
+          ${throughBlock === undefined ? '' : 'AND a."blockNumber" <= :throughBlock'}
       )
       SELECT a.*,
         (SELECT b."blockHash" FROM ${IndexedBlock.getTableName()} b
@@ -181,6 +183,7 @@ class StakingRepository {
         replacements: {
           stakerAddress: stakerAddress.toLowerCase(),
           limit,
+          throughBlock,
           cursorBlockNumber: cursor?.blockNumber,
           cursorLogIndex: cursor?.logIndex,
         },
@@ -498,7 +501,7 @@ class StakingRepository {
     });
   }
 
-  public async getClaimedTotals(stakerAddress: string): Promise<{
+  public async getClaimedTotals(stakerAddress: string, throughBlock?: number): Promise<{
     totalClaimedRaw: string;
     rewardsClaimedRaw: string;
     stakedFundsReclaimedRaw: string;
@@ -521,11 +524,12 @@ class StakingRepository {
       FROM ${table}
       WHERE "stakerAddress" = :stakerAddress
         ${contractVersions ? 'AND "contractVersion" IN (:contractVersions)' : ''}
+        ${throughBlock === undefined ? '' : 'AND "blockNumber" <= :throughBlock'}
         AND "eventType" IN ('Unstaked', 'StakeClaimed')
       ORDER BY "blockNumber" ASC, "logIndex" ASC, "id" ASC
       `,
       {
-        replacements: { stakerAddress: stakerAddress.toLowerCase(), ...(contractVersions ? { contractVersions } : {}) },
+        replacements: { stakerAddress: stakerAddress.toLowerCase(), throughBlock, ...(contractVersions ? { contractVersions } : {}) },
         type: QueryTypes.SELECT,
       },
     );

@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import { isAddress } from "ethers";
 import stakingService from "../services/staking.service";
 import { catchAsync } from "../middlewares/catchAsync.middleware";
 import stakingHelper from "../helpers/staking.helper";
@@ -14,6 +15,19 @@ class StakingController {
         await stakingService.getPoolTotalStaked(poolAddress);
 
       responseHelper.success(res, { data: { poolTotalStaked } });
+    },
+  );
+
+  public getPortfolio = catchAsync(
+    async (req: Request, res: Response): Promise<void> => {
+      res.set("Cache-Control", "private, no-store");
+      const { address } = req.params;
+      if (typeof address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(address) ||
+          !isAddress(address) || Object.keys(req.query).length > 0) {
+        throw new AppError("Provide a valid wallet address without query parameters.", 400);
+      }
+      const data = await stakingService.getPortfolio(address.toLowerCase());
+      responseHelper.success(res, { data });
     },
   );
 
