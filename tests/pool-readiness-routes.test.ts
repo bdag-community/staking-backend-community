@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -68,6 +69,64 @@ test('real pool routes fail closed on incomplete Mainnet indexing while direct c
       }
     }
     failure=null;
+    await t.test('resamples a moving head once and rechecks the database and network on each attempt', async sub => {
+      let attempts = 0, watermarks = 0, identities = 0;
+      const original = provider.getBlock;
+      const send = provider.send;
+      sub.mock.method(provider, 'send', async (method:string, args:unknown[]) => {
+        if (method === 'eth_chainId') identities++;
+        return send(method,args);
+      });
+      let mode: 'reorg' | 'behind' | 'persistent' | 'broken' = 'reorg';
+      sub.mock.method(provider, 'getBlock', async (block:number|string) => {
+        if (block === 236) {
+          watermarks++;
+          if (mode === 'broken') return null;
+        }
+        if (block === 'latest') {
+          attempts++;
+          if (mode === 'behind' && attempts === 1) return { number:299, hash, timestamp:1 };
+        }
+        if (block === 300 && (mode === 'persistent' || (mode === 'reorg' && attempts === 1))) return null;
+        return original(block);
+      });
+      for (const scenario of ['reorg','behind','persistent','broken'] as const) {
+        mode = scenario;
+        attempts = watermarks = identities = 0;
+        const response = await fetch(base + '/indexing/status');
+        assert.equal(response.status, mode === 'broken' || mode === 'persistent' ? 503 : 200, mode);
+        assert.equal(watermarks, mode === 'broken' ? 1 : 2);
+        assert.equal(identities, watermarks * 2);
+      }
+    });
+    await t.test('concurrent global refreshes share bounded work and failed reads are never cached', async sub => {
+      const pools = Array.from({length: 64}, (_, i) => ({address: '0x' + (i + 1).toString(16).padStart(40,'0')}));
+      sub.mock.method(repository, 'getAllPools', async () => pools);
+      sub.mock.method(repository, 'countPools', async () => pools.length);
+      sub.mock.method(blockchain, 'getEpochStatus', async () => ({currentEpoch: 1}));
+      let reads = 0, active = 0, peak = 0, fail = true;
+      sub.mock.method(blockchain, 'getPoolTotalStaked', async (address: string) => {
+        ++reads;
+        peak = Math.max(peak, ++active);
+        await setImmediate();
+        --active;
+        if (fail && address === pools.at(-1)!.address) throw Error('private provider failure');
+        return 10n ** 18n;
+      });
+      (staking as unknown as {globalStatsCache:unknown}).globalStatsCache = null;
+      const half = await fetch(base + '/global-stats');
+      assert.equal(half.status, 503);
+      assert.doesNotMatch(await half.text(), /private provider/);
+      fail = false;
+      reads = peak = 0;
+      const results = await Promise.all([staking.getGlobalStats(), staking.getGlobalStats()]);
+      for (const result of results) assert.equal(result.totalStaked, '64.0');
+      assert.equal(reads, pools.length);
+      assert.ok(peak > 0 && peak <= 6, 'unexpected parallel reads: ' + peak);
+      ready = false;
+      assert.equal((await fetch(base + '/global-stats')).status, 503);
+      ready = true;
+    });
     const originalDigest=config.GOVERNANCE_FIXTURE_MANIFEST_HASH;
     config.GOVERNANCE_FIXTURE_MANIFEST_HASH='0'.repeat(64);
     const unavailable=await fetch(base+'/indexing/status');
