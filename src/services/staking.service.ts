@@ -1,5 +1,7 @@
 import { ethers } from "ethers";
 import config from "../config/app.config";
+import { createReadSingleFlight } from './read-single-flight';
+import { readActivityBalance } from './activity-balance';
 import { readMainnetPrincipal, verifyPositionHead } from './mainnet-positions';
 import {requireMainnetIndexReady} from './indexing-status';
 import stakingRepository from "../repositories/staking.repository";
@@ -238,14 +240,31 @@ class StakingService {
     }
   }
 
+  private readonly poolListReads = createReadSingleFlight<PoolListResponse>(
+    32, 'Pool reads are busy. Please retry shortly.',
+  );
+
   public async getPools(
     limit: number = 10,
     cursor?: string,
     status: PoolStatus = PoolStatus.ALL,
     search?: string
   ): Promise<PoolListResponse> {
+    await requireMainnetIndexReady();
+    // Check the index for each request, then share identical unfinished
+    // directory pages. No completed result or failure survives the read.
+    const load = () => this.loadPools(limit, cursor, status, search);
+    if (Number(config.NETWORK_ID) !== 1404) return load();
+    return this.poolListReads(JSON.stringify([limit, cursor, status, search]), load);
+  }
+
+  private async loadPools(
+    limit: number,
+    cursor: string | undefined,
+    status: PoolStatus,
+    search?: string
+  ): Promise<PoolListResponse> {
     try {
-      await requireMainnetIndexReady();
       const decodedCursor = decodeCursor(
         cursor,
         PAGINATION_CONSTANTS.MINERS_CURSOR_KEYS
@@ -495,15 +514,14 @@ class StakingService {
 
       const activityRows = activities.slice(0, limit);
       const activityRowsWithBalances = await Promise.all(
-        activityRows.map(async (activity: any) => {
+        activityRows.map(async ({ indexedBlockHash, ...activity }) => {
           const stakedBalanceAfterRaw = activity.stakedBalanceAfterRaw;
           let walletBalanceAfterRaw: string | null = null;
 
           try {
             walletBalanceAfterRaw = (
-              await blockchainService.getNativeBalance(
-                activity.stakerAddress,
-                Number(activity.blockNumber)
+              await readActivityBalance(
+                activity.stakerAddress, Number(activity.blockNumber), indexedBlockHash,
               )
             ).toString();
           } catch (balanceError: any) {

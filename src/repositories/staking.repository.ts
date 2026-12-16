@@ -1,5 +1,6 @@
 import { Op, QueryTypes } from "sequelize";
 import {
+  IndexedBlock,
   IndexerState,
   PoolAddress,
   PortfolioHistory,
@@ -167,8 +168,10 @@ class StakingRepository {
         FROM ${table} a
         WHERE a."stakerAddress" = :stakerAddress
       )
-      SELECT *
-      FROM activity_with_balances
+      SELECT a.*,
+        (SELECT b."blockHash" FROM ${IndexedBlock.getTableName()} b
+         WHERE b."blockNumber" = a."blockNumber") AS "indexedBlockHash"
+      FROM activity_with_balances a
       WHERE 1 = 1
       ${cursorClause}
       ORDER BY "blockNumber" DESC, "logIndex" DESC
