@@ -64,6 +64,11 @@ test('census pins the newest indexed canonical confirmed block, skips future del
     // An API read saw 82 before a worker advanced to 90. It must discover
     // later delegations through the verified RPC interval, not mix cursors.
     await IndexedBlock.create({ blockNumber: 82, blockHash: hash('8'), parentHash: hash('7'), timestamp: 82, miner: null });
+    const { default: activity } = await import('../src/repositories/staking.repository');
+    const history = await activity.getUserRecentActivity(newStaker, 10);
+    assert.equal(history[0].indexedBlockHash, hash('8'));
+    const missingHeader = await activity.getUserRecentActivity(migrated, 10);
+    assert.equal(missingHeader[0].indexedBlockHash, null);
     const sources = new GovernanceRepository();
     assert.deepEqual(await sources.stakingSourcePools(migrated, 82), {blockNumber:82, blockHash:hash('8'), pools:[]});
     assert.deepEqual((await sources.stakingSourcePools(migrated)).pools, [oldPool, destinationPool]);

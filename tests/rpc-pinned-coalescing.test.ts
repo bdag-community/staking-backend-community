@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
+import { ethers } from 'ethers';
 import { MainnetApiReadProvider, RpcReadProvider } from '../src/services/rpc-read-provider';
 
 async function fixture(run: (provider: RpcReadProvider, requests: any[]) => Promise<void>, failFirst = false) {
@@ -101,5 +102,86 @@ test('Mainnet batches bounded reads, matches unordered IDs, and never retries HT
   } finally {
     provider.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+const readBatch = (id: number): ethers.JsonRpcPayload =>
+  ({ jsonrpc: '2.0', method: 'eth_blockNumber', params: [], id });
+
+test('Mainnet transfers released slots in FIFO order and rejects queue overflow and writes', async t => {
+  const provider = new MainnetApiReadProvider('http://127.0.0.1:1');
+  const sent: number[] = [];
+  const finish: (() => void)[] = [];
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  t.mock.method(ethers.JsonRpcProvider.prototype, '_send', async ({ id }: ethers.JsonRpcPayload) => {
+    sent.push(id);
+    await new Promise<void>(resolve => finish.push(resolve));
+    if (id === 0) throw Error('upstream unavailable');
+    return [{ id, result: '0x1' }];
+  });
+  try {
+    const requests = Array.from({ length: 30 }, (_, i) => provider._send(readBatch(i)));
+    const completion = Promise.allSettled(requests);
+    await flush();
+    assert.equal(sent.length, 10);
+    await assert.rejects(provider._send({ ...readBatch(30), method: 'eth_sendRawTransaction' }), /Invalid/);
+    await assert.rejects(provider._send(readBatch(31)), /busy/);
+    for (let i = 0; i < 30; i++) {
+      finish[i]();
+      await flush();
+      assert.equal(sent.length, Math.min(i + 11, 30));
+    }
+    assert.deepEqual(sent, Array.from({ length: 30 }, (_, i) => i));
+    const results = await completion;
+    assert.equal(results[0].status, 'rejected');
+    assert.ok(results.slice(1).every(r => r.status === 'fulfilled'));
+  } finally {
+    provider.destroy();
+  }
+});
+
+test('expired Mainnet reads are removed before any later slot can dispatch them', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const provider = new MainnetApiReadProvider('http://127.0.0.1:1');
+  const sent: number[] = [];
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  t.mock.method(ethers.JsonRpcProvider.prototype, '_send', async ({ id }: ethers.JsonRpcPayload) => {
+    sent.push(id);
+    await hold;
+    return [{ id, result: '0x1' }];
+  });
+  try {
+    const active = Array.from({ length: 10 }, (_, i) => provider._send(readBatch(i)));
+    const expired = assert.rejects(provider._send(readBatch(10)), /busy/);
+    t.mock.timers.tick(1_500);
+    await expired;
+    const next = provider._send(readBatch(11));
+    release();
+    await Promise.all([...active, next]);
+    assert.deepEqual(sent, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11]);
+  } finally {
+    provider.destroy();
+  }
+});
+
+test('Mainnet cancels stalled HTTP reads even if a custom transport ignores timeout', { timeout: 2_000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const provider = new MainnetApiReadProvider('http://127.0.0.1:1');
+  const connection = provider._getConnection();
+  assert.equal(connection.timeout, 10_000);
+  const transport = new ethers.FetchRequest('http://127.0.0.1:1');
+  transport.timeout = connection.timeout;
+  transport.getUrlFunc = (_req, signal) => new Promise((_resolve, reject) => {
+    signal!.addListener(() => reject(new Error('aborted')));
+  });
+  t.mock.method(ethers.JsonRpcProvider.prototype, '_getConnection', () => transport);
+  try {
+    const failed = assert.rejects(provider._send(readBatch(0)), /aborted/);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    t.mock.timers.tick(10_001);
+    await failed;
+  } finally {
+    provider.destroy();
   }
 });

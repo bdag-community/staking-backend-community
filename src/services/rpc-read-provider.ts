@@ -49,6 +49,7 @@ export class RpcReadProvider extends ethers.JsonRpcProvider {
 // backfills and wallet broadcasts on their existing, separate providers.
 export class MainnetApiReadProvider extends RpcReadProvider {
   private active = 0;
+  private readonly waiting = new Set<() => boolean>();
 
   constructor(url: string) {
     const connection = new ethers.FetchRequest(url);
@@ -57,6 +58,58 @@ export class MainnetApiReadProvider extends RpcReadProvider {
     connection.timeout = 10_000;
     connection.setThrottleParams({ maxAttempts: 1 });
     super(connection, 1404, { staticNetwork: true, batchMaxCount: 8, batchStallTime: 12 });
+  }
+
+  // The app's custom fetch transport listens for cancellation but does not
+  // enforce FetchRequest.timeout on its own. Cancel only this HTTP request.
+  override _getConnection() {
+    const request = super._getConnection();
+    const send = request.getUrlFunc;
+    request.getUrlFunc = async (req, signal) => {
+      const timer = setTimeout(() => request.cancel(), req.timeout);
+      try { return await send(req, signal); }
+      finally { clearTimeout(timer); }
+    };
+    return request;
+  }
+
+  private async acquireSlot() {
+    if (this.destroyed) throw new Error('Mainnet API provider destroyed');
+    // Leave half of the gateway's 20 concurrent requests for other consumers.
+    if (this.active < 10) { this.active++; return; }
+    if (this.waiting.size >= 20) throw new Error('Mainnet API reads are busy');
+
+    // Keep queue time plus the HTTP deadline below the service's 12s limit.
+    const waitMs = 1_250;
+    const deadline = performance.now() + waitMs;
+    await new Promise<void>((resolve, reject) => {
+      const wake = () => {
+        this.waiting.delete(wake);
+        clearTimeout(timer);
+        if (this.destroyed || performance.now() >= deadline) {
+          reject(new Error('Mainnet API reads are busy'));
+          return false;
+        }
+        resolve();
+        return true;
+      };
+      const timer = setTimeout(() => {
+        this.waiting.delete(wake);
+        reject(new Error('Mainnet API reads are busy'));
+      }, waitMs);
+      this.waiting.add(wake);
+    });
+  }
+
+  private releaseSlot() {
+    // Set iteration is FIFO. Hand the existing slot to the first live waiter.
+    for (const wake of this.waiting) if (wake()) return;
+    this.active--;
+  }
+
+  override destroy() {
+    super.destroy();
+    for (const wake of this.waiting) wake();
   }
 
   override async send(method: string, params: Array<any> | Record<string, any>) {
@@ -70,17 +123,16 @@ export class MainnetApiReadProvider extends RpcReadProvider {
     if (rows.length > 8 || ids.size !== rows.length || rows.some(row => !READS.has(row.method))) {
       throw new Error('Invalid Mainnet API read batch');
     }
-    // Reserve headroom on the 20-request gateway for other API consumers.
-    if (this.active >= 10) throw new Error('Mainnet API reads are busy');
-    this.active++;
+    await this.acquireSlot();
     try {
+      if (this.destroyed) throw new Error('Mainnet API provider destroyed');
       const result = await super._send(payload);
       if (result.length !== rows.length || result.some(row => !row || !ids.delete(row.id))) {
         throw new Error('Invalid Mainnet API response IDs');
       }
       return result;
     } finally {
-      this.active--;
+      this.releaseSlot();
     }
   }
 }
