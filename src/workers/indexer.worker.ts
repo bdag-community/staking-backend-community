@@ -13,6 +13,7 @@ import { confirmedHead, findReorgAncestor, indexingOptions, reorgRewindTarget } 
 import { persistCanonicalRange, persistLegacyEventRange, legacyCursorKey, CanonicalRange, RangeProjection } from "../indexing/canonical-range.persistence";
 import { assertCanonicalRange, assertCanonicalRangeTail, CanonicalRangeObservation } from "../indexing/canonical-range.validation";
 import { mapBounded } from "../indexing/bounded-reads";
+import { catchUpConfirmedRanges, checkedHeader, headerBatchOptions, HeaderBatchProvider } from "../indexing/header-batches";
 import { verifyNetworkIdentity } from "../indexing/network-identity";
 import { loadEpochRelease } from '../services/epoch-release';
 import { nextIndexBlock, verifyIndexingBoundary } from '../indexing/start-boundary';
@@ -24,6 +25,7 @@ interface CollectedStakingActivities {
 
 class Indexer {
   private provider: ethers.JsonRpcProvider;
+  private readonly batchedHeaders: HeaderBatchProvider | null;
   private isIndexing: boolean;
   private readonly registry: ContractRegistry;
   private boundary = 0;
@@ -34,8 +36,14 @@ class Indexer {
     this.provider = new RpcReadProvider(
       config.RPC_URL,
       Number(config.NETWORK_ID),
-      { staticNetwork: true, batchMaxCount: 1 }
+      { staticNetwork: true, batchMaxCount: 1, cacheTimeout: -1 }
     );
+    const batching = headerBatchOptions(
+      Number(config.NETWORK_ID), this.options.scope, this.options.concurrency,
+      Number(process.env.INDEXER_HEADER_BATCH_SIZE ?? 1),
+      Number(process.env.INDEXER_HEADER_BATCH_CONCURRENCY ?? 3),
+    );
+    this.batchedHeaders = batching ? new HeaderBatchProvider(config.RPC_URL, batching) : null;
     this.isIndexing = false;
     this.registry = registryFromEnvironment(config.STAKING_CONTRACTS_JSON, config.STAKING_CONTRACT_ADDRESS);
   }
@@ -72,7 +80,7 @@ class Indexer {
       const before = (await this.collectBlock(to)).block;
       const collected = await this.collectStakingActivities(from, to, undefined, true);
       const numbers = [...new Set(collected.observations.map(log => log.blockNumber))];
-      const blocks = await mapBounded(numbers, this.options.concurrency, number => this.collectBlock(number));
+      const blocks = await this.collectHeaders(numbers);
       const after = (await this.collectBlock(to)).block;
       const anchor = (await this.collectBlock(this.boundary)).block;
       if (anchor.hash.toLowerCase() !== config.INDEXER_START_BLOCK_HASH?.toLowerCase()) throw new Error('Mainnet activation anchor changed during legacy import');
@@ -90,25 +98,17 @@ class Indexer {
       await this.verifyIdentity();
       await this.reconcileCanonicalHistory();
       fromBlock = nextIndexBlock(this.boundary, await stakingRepository.getLatestIndexedBlock());
-      let latestBlock = await this.confirmedHead();
+      const latestBlock = await this.confirmedHead();
       const step = this.options.batchSize;
 
       logger.info(`Indexing from block ${fromBlock} to ${latestBlock}`);
 
-      for (let i = fromBlock; i <= latestBlock; i += step) {
-        const toBlock = Math.min(i + step - 1, latestBlock);
-        await this.persistRange(await this.collectRange(i, toBlock));
-
-        if (i % 500 < step || toBlock >= latestBlock) {
-          logger.info(
-            `Progress: Indexed up to block ${toBlock}/${latestBlock}`,
-          );
+      await catchUpConfirmedRanges(fromBlock, latestBlock, step, async (from, to, confirmed) => {
+        await this.persistRange(await this.collectRange(from, to));
+        if (from % 500 < step || to === confirmed) {
+          logger.info(`Progress: Indexed up to block ${to}/${confirmed}`);
         }
-
-        if (toBlock >= latestBlock) {
-          latestBlock = await this.confirmedHead();
-        }
-      }
+      }, () => this.confirmedHead());
 
       logger.info("Past blocks indexing completed.");
       this.isIndexing = false;
@@ -155,10 +155,15 @@ class Indexer {
     poll();
   }
 
-  private async collectBlock(blockNumber: number): Promise<{ block: { number: number; hash: string; parentHash: string; timestamp: number; miner: string | null }; pool: { address: string; blockNumber: number; timestamp: number } | null }> {
+  private collectHeaders(numbers: number[]) {
+    const provider = this.batchedHeaders ?? this.provider;
+    return mapBounded(numbers, this.batchedHeaders?.readWindow ?? this.options.concurrency,
+      number => this.collectBlock(number, provider));
+  }
+
+  private async collectBlock(blockNumber: number, provider = this.provider): Promise<{ block: { number: number; hash: string; parentHash: string; timestamp: number; miner: string | null }; pool: { address: string; blockNumber: number; timestamp: number } | null }> {
     try {
-      const block = await this.callWithRetry(() => this.provider.getBlock(blockNumber));
-      if (!block || !block.hash || !block.parentHash) throw new Error(`Missing canonical block ${blockNumber}`);
+      const block = checkedHeader(blockNumber, await this.callWithRetry(() => provider.getBlock(blockNumber)));
       const miner = block.miner?.toLowerCase() ?? null;
       const pool = miner && miner !== BLOCKCHAIN_CONSTANTS.ZERO_ADDRESS
         ? { address: miner, blockNumber, timestamp: Number(block.timestamp) }
@@ -177,10 +182,14 @@ class Indexer {
 
   private async collectRange(fromBlock: number, toBlock: number): Promise<CanonicalRange> {
     const prior = (await governanceRepository.recentBlocks(1))[0];
+    if (this.options.scope === "mainnet-activation" && fromBlock > this.boundary &&
+        prior?.blockNumber !== fromBlock - 1) {
+      throw new Error(`Missing canonical predecessor for block ${fromBlock}`);
+    }
     const [staking, governance, collected] = await Promise.all([
       this.collectStakingActivities(fromBlock, toBlock, undefined, this.options.scope === 'mainnet-activation'),
       this.indexGovernanceEvents(fromBlock, toBlock),
-      mapBounded(Array.from({ length: toBlock - fromBlock + 1 }, (_, offset) => fromBlock + offset), this.options.concurrency, (number) => this.collectBlock(number)),
+      this.collectHeaders(Array.from({ length: toBlock - fromBlock + 1 }, (_, offset) => fromBlock + offset)),
     ]);
     const previousBlock = prior?.blockNumber === fromBlock - 1
       ? { number: prior.blockNumber, hash: prior.blockHash, parentHash: prior.parentHash, timestamp: prior.timestamp, miner: prior.miner }
@@ -258,21 +267,23 @@ class Indexer {
         const uniqueBlocks = [
           ...new Set(logs.map((l) => Number(l.blockNumber))),
         ];
-        await mapBounded(uniqueBlocks, this.options.concurrency, async (bn) => {
-            const b = await this.callWithRetry(() =>
-              this.provider.getBlock(bn),
-            );
-            if (b) blockTimestamps.set(bn, b.timestamp);
-            else throw new Error(`Could not fetch block ${bn}`);
-          });
+        const headers = await this.collectHeaders(uniqueBlocks);
+        const headerByNumber = new Map(headers.map(({ block }) => [block.number, block]));
+        for (const log of logs) {
+          const block = headerByNumber.get(Number(log.blockNumber));
+          if (!block || block.hash.toLowerCase() !== log.blockHash.toLowerCase()) {
+            throw new Error(`Staking event header mismatch at block ${log.blockNumber}`);
+          }
+          blockTimestamps.set(block.number, block.timestamp);
+        }
       } else if (timestamp !== undefined) {
         blockTimestamps.set(fromBlock, timestamp);
       } else {
-        const b = await this.callWithRetry(() =>
-          this.provider.getBlock(fromBlock),
-        );
-        if (b) blockTimestamps.set(fromBlock, b.timestamp);
-        else throw new Error(`Could not fetch block ${fromBlock}`);
+        const { block } = await this.collectBlock(fromBlock);
+        if (logs.some(log => block.hash.toLowerCase() !== log.blockHash.toLowerCase())) {
+          throw new Error(`Staking event header mismatch at block ${fromBlock}`);
+        }
+        blockTimestamps.set(fromBlock, block.timestamp);
       }
 
       for (const log of logs) {
