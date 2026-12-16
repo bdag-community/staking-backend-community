@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
-import { RpcReadProvider } from '../src/services/rpc-read-provider';
+import { MainnetApiReadProvider, RpcReadProvider } from '../src/services/rpc-read-provider';
 
 async function fixture(run: (provider: RpcReadProvider, requests: any[]) => Promise<void>, failFirst = false) {
   const requests: any[] = [];
@@ -56,4 +56,50 @@ test('a shared failed fixed-block read is removed so a later attempt can recover
     assert.equal(await provider.send('eth_call', call), '0x01');
     assert.equal(requests.length, 2);
   }, true);
+});
+
+test('Mainnet batches bounded reads, matches unordered IDs, and never retries HTTP 429 or dispatches writes', async () => {
+  const batches: number[] = [];
+  let mode: 'ok' | 'missing' | 'duplicate' | 'busy' = 'ok';
+  const server = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    const rows = Array.isArray(payload) ? payload : [payload];
+    batches.push(rows.length);
+    if (mode === 'busy') { res.writeHead(429); res.end(); return; }
+    const replies = rows.map(row => ({ jsonrpc: '2.0', id: row.id, result: row.params[0] })).reverse();
+    if (mode === 'missing') replies.pop();
+    if (mode === 'duplicate') replies[1].id = replies[0].id;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(Array.isArray(payload) ? replies : replies[0]));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as { port: number };
+  const provider = new MainnetApiReadProvider(`http://127.0.0.1:${address.port}`);
+  const request = (tag: string) => provider.send('eth_getBlockByNumber', [tag, false]);
+  try {
+    await assert.rejects(provider.send('eth_sendRawTransaction', []), /only reads/);
+    assert.equal(batches.length, 0);
+    const tags = Array.from({ length: 17 }, (_, i) => '0x' + i.toString(16));
+    assert.deepEqual(await Promise.all(tags.map(request)), tags);
+    assert.ok(batches.every(size => size > 0 && size <= 8));
+    assert.ok(batches.some(size => size > 1));
+    assert.equal(batches.reduce((total, size) => total + size, 0), tags.length);
+    for (const fault of ['missing','duplicate'] as const) {
+      mode = fault;
+      await assert.rejects(provider._send([42, 43].map(id => ({
+        id, jsonrpc: '2.0', method: 'eth_getBlockByNumber', params: [String(id), false],
+      }))), /response IDs/);
+    }
+    mode = 'busy';
+    const count = batches.length;
+    await assert.rejects(request('0x44'));
+    assert.equal(batches.length, count + 1);
+    mode = 'ok';
+    assert.equal(await request('0x45'), '0x45');
+  } finally {
+    provider.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });

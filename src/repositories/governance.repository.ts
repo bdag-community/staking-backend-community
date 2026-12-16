@@ -202,24 +202,40 @@ export class GovernanceRepository {
   }
 
   public async getEpoch(epoch: number): Promise<Epoch | null> { return Epoch.findByPk(epoch); }
-  public async stakingSourcePools(wallet:string):Promise<{blockNumber:number;blockHash:string;pools:string[]}> {
+  public async stakingSourcePools(wallet:string, throughBlock?:number):Promise<{blockNumber:number;blockHash:string;pools:string[]}> {
     return sequelize.transaction({isolationLevel:Transaction.ISOLATION_LEVELS.REPEATABLE_READ},async transaction=>{
       const watermark=await IndexerState.findByPk('last_indexed_block',{transaction});
       if(!watermark)throw new AppError('Voting source index is not available',503);
-      const boundary=await IndexedBlock.findByPk(watermark.lastBlock,{transaction});
+      // Portfolio reads pin the cursor verified before this transaction.
+      // A worker may have advanced meanwhile. Never read past that cursor.
+      const block = throughBlock ?? watermark.lastBlock;
+      if (!Number.isSafeInteger(block) || block < 0 || block > watermark.lastBlock) {
+        throw new AppError('The staking index changed during the read. Please retry.', 503);
+      }
+      const boundary=await IndexedBlock.findByPk(block,{transaction});
       if(!boundary)throw new AppError('Voting source index boundary is not available',503);
       const normalized=ethers.getAddress(wallet).toLowerCase();
       const [activities,operator]=await Promise.all([
-        StakingActivity.findAll({where:{stakerAddress:normalized,blockNumber:{[Op.lte]:boundary.blockNumber}},attributes:['poolAddress','fromPoolAddress','toPoolAddress'],transaction}),
+        StakingActivity.findAll({where:{stakerAddress:normalized,blockNumber:{[Op.lte]:boundary.blockNumber}},attributes:['poolAddress','fromPoolAddress','toPoolAddress','blockNumber'],transaction}),
         PoolAddress.findOne({where:{address:normalized,firstSeenBlock:{[Op.lte]:boundary.blockNumber}},transaction}),
       ]);
       // Do not filter by remaining stake: completed source-epoch rewards survive an exit.
-      const pools=new Set<string>();
-      if(operator)pools.add(normalized);
-      for(const activity of activities)for(const value of [activity.poolAddress,activity.fromPoolAddress,activity.toPoolAddress]){
-        if(value && value!==ethers.ZeroAddress){if(!ethers.isAddress(value))throw new AppError('Indexed voting pool is invalid',503);pools.add(ethers.getAddress(value).toLowerCase());}
+      // Portfolio withdrawals consume recent pools first. Preserve the
+      // existing activity ordering and the voting reader's default ordering.
+      const lastActivity = new Map<string, number>();
+      if (operator) lastActivity.set(normalized, -1);
+      for (const activity of activities) {
+        for (const value of [activity.poolAddress, activity.fromPoolAddress, activity.toPoolAddress]) {
+          if (!value || value === ethers.ZeroAddress) continue;
+          if (!ethers.isAddress(value)) throw new AppError('Indexed voting pool is invalid',503);
+          const pool = ethers.getAddress(value).toLowerCase();
+          lastActivity.set(pool, Math.max(lastActivity.get(pool) ?? -1, activity.blockNumber));
+        }
       }
-      return {blockNumber:boundary.blockNumber,blockHash:boundary.blockHash,pools:[...pools].sort()};
+      const pools = [...lastActivity.keys()];
+      if (throughBlock === undefined) pools.sort();
+      else pools.sort((a,b) => lastActivity.get(b)! - lastActivity.get(a)! || b.localeCompare(a));
+      return {blockNumber:boundary.blockNumber,blockHash:boundary.blockHash,pools};
     });
   }
   public async getActivation(): Promise<Activation | null> { return Activation.findByPk("current"); }
