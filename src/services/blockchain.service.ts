@@ -82,16 +82,16 @@ class BlockchainService {
     throw lastError;
   }
 
-  public async getPoolTotalStaked(poolAddress: string): Promise<bigint> {
+  public async getPoolTotalStaked(poolAddress: string, blockTag: number | "latest" = "latest"): Promise<bigint> {
     return await this.withRetry(
-      () => this.contract.poolTotalStake(poolAddress),
+      () => this.contract.poolTotalStake(poolAddress, { blockTag }),
       { method: "poolTotalStake", poolAddress }
     );
   }
 
-  public async getPoolTotalAssets(poolAddress: string): Promise<bigint> {
+  public async getPoolTotalAssets(poolAddress: string, blockTag: number | "latest" = "latest"): Promise<bigint> {
     return await this.withRetry(
-      () => this.contract.poolTotalAssets(poolAddress),
+      () => this.contract.poolTotalAssets(poolAddress, { blockTag }),
       { method: "poolTotalAssets", poolAddress }
     );
   }
@@ -166,8 +166,8 @@ class BlockchainService {
     });
   }
 
-  public async getMinerSplit(): Promise<bigint> {
-    return await this.withRetry(() => this.contract.minerSplit(), {
+  public async getMinerSplit(blockTag: number | "latest" = "latest"): Promise<bigint> {
+    return await this.withRetry(() => this.contract.minerSplit({ blockTag }), {
       method: "minerSplit",
     });
   }
@@ -235,9 +235,9 @@ class BlockchainService {
     }
   }
 
-  public async getStorage(address: string, slot: string): Promise<string> {
+  public async getStorage(address: string, slot: string, blockTag?: number): Promise<string> {
     try {
-      return await this.provider.getStorage(address, slot);
+      return await this.provider.getStorage(address, slot, blockTag);
     } catch (error: any) {
       logger.error("Blockchain getStorage failed", {
         address,

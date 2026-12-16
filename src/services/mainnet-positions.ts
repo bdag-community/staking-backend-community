@@ -8,14 +8,22 @@ import blockchainService from './blockchain.service';
 import { getIndexingStatus } from './indexing-status';
 import { createReadSingleFlight } from './read-single-flight';
 
+// Each principal or yield lookup costs one call. The API transport
+// accepts eight calls per HTTP batch and bounds concurrent batches.
+export const POSITION_BATCH_SIZE = 8;
 const staking = new ethers.Interface(abi);
 const events = ['Staked', 'Redelegated', 'Unstaked'].map(name => staking.getEvent(name)!.topicHash);
-type Snapshot = { headBlock: number; headHash: string };
+export type PositionBlock = {
+  headBlock: number;
+  headHash: string;
+  indexedThroughBlock: number;
+  observedAt: string;
+};
 const inFlight = createReadSingleFlight<Awaited<ReturnType<typeof loadPrincipal>>>(
   12, 'Portfolio reads are busy. Please retry shortly.',
 );
 
-export async function verifyPositionHead(snapshot: Snapshot) {
+export async function verifyPositionHead(snapshot: PositionBlock) {
   // getBlock can return an ethers cache hit from before the position reads.
   const block = await blockchainService.getProvider().send('eth_getBlockByNumber', [
     ethers.toQuantity(snapshot.headBlock), false,
@@ -29,7 +37,8 @@ export async function verifyPositionHead(snapshot: Snapshot) {
 // Indexed events identify candidate pools. Bridge the unindexed tail at the
 // verified head so that a new deposit is visible before history catches up.
 // Neither the event amount nor an unconfirmed log is used as a balance.
-async function loadPrincipal(wallet: string, snapshot: Snapshot, throughBlock: number) {
+async function loadPrincipal(wallet: string, snapshot: PositionBlock) {
+  const throughBlock = snapshot.indexedThroughBlock;
   const indexed = await governanceRepository.stakingSourcePools(wallet, throughBlock);
   const provider = blockchainService.getProvider();
   const gap = snapshot.headBlock - indexed.blockNumber;
@@ -69,23 +78,32 @@ async function loadPrincipal(wallet: string, snapshot: Snapshot, throughBlock: n
   }
   const newest = [...recent.keys()].sort((a,b) => recent.get(b)! - recent.get(a)! || b.localeCompare(a));
   const candidates = new Set([...newest, ...indexed.pools, wallet]);
-  const positions = await mapBounded([...candidates], 4, async poolAddress => ({
+  const positions = await mapBounded([...candidates], POSITION_BATCH_SIZE, async poolAddress => ({
     poolAddress,
     amount: await blockchainService.getPoolStakerAmount(poolAddress, wallet, snapshot.headBlock),
   }));
-  return { ...snapshot, positions: positions.filter(row => row.amount > 0n) };
+  return positions.filter(row => row.amount > 0n);
 }
 
-export async function readMainnetPrincipal(address: string) {
-  const wallet = ethers.getAddress(address).toLowerCase();
-  // Every caller verifies readiness. Join only unfinished reads for this
-  // wallet at this exact head. Nothing survives a new block or a reorg.
+export async function getPositionBlock(): Promise<PositionBlock> {
   const status = await getIndexingStatus();
-  const through = status.indexedThroughBlock;
-  if (status.status !== 'ready' || through === null) {
+  if (status.status !== 'ready' || status.indexedThroughBlock === null) {
     throw new AppError('Mainnet staking history is catching up. Please retry shortly.', 503);
   }
-  return inFlight([wallet, status.headHash, through].join(':'), () => loadPrincipal(wallet, {
-    headBlock: status.headBlock, headHash: status.headHash,
-  }, through));
+  return {
+    headBlock: status.headBlock,
+    headHash: status.headHash,
+    indexedThroughBlock: status.indexedThroughBlock,
+    observedAt: status.observedAt,
+  };
 }
+
+// Start discovery immediately. Unbonding and confirmed activity can load
+// independently while principal is read. No result crosses a chain head.
+export function startPositionRead(address: string, block: PositionBlock) {
+  const wallet = ethers.getAddress(address).toLowerCase();
+  const key = [wallet, block.headHash, block.indexedThroughBlock].join(':');
+  return { ...block, positions: inFlight(key, () => loadPrincipal(wallet, block)) };
+}
+
+export type PositionRead = ReturnType<typeof startPositionRead>;

@@ -17,6 +17,7 @@ class IndexRoutes {
   }
 
   public initializeRoutes() {
+    this.router.get("/portfolio/:address", stakingController.getPortfolio);
     this.router.use(stakingRoutes);
     this.router.use(poolRoutes);
     this.router.use(epochRoutes);
