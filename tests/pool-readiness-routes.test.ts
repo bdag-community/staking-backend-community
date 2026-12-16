@@ -130,6 +130,87 @@ test('real pool routes fail closed on incomplete Mainnet indexing while direct c
       assert.equal((await fetch(base + '/global-stats')).status, 503);
       ready = true;
     });
+    await t.test('only identical in-flight Mainnet pool pages share reads after readiness checks', async sub => {
+      let reads = 0, fail = true;
+      let pending = Promise.resolve();
+      sub.mock.method(repository, 'getAllPools', async () => {
+        reads++;
+        await pending;
+        if (fail) throw Error('lookup failed');
+        return [];
+      });
+      // Hold the first page until all four independent readiness checks
+      // finish. File I/O can span multiple event-loop turns.
+      const pages = async () => {
+        let release!: () => void;
+        pending = new Promise<void>(resolve => { release = resolve; });
+        const service = staking as unknown as { poolListReads: (...args: any[]) => unknown };
+        const spy = sub.mock.method(service, 'poolListReads');
+        const results = Promise.allSettled([
+          staking.getPools(), staking.getPools(), staking.getPools(5),
+          staking.getPools(10, undefined, undefined, 'abc'),
+        ]);
+        try {
+          const deadline = performance.now() + 2000;
+          while (spy.mock.callCount() < 4 && performance.now() < deadline) await setImmediate();
+          assert.equal(spy.mock.callCount(), 4);
+        } finally {
+          release();
+          spy.mock.restore();
+        }
+        return results;
+      };
+      assert.ok((await pages()).every(row => row.status === 'rejected'));
+      assert.equal(reads, 3);
+      fail = false;
+      assert.ok((await pages()).every(row => row.status === 'fulfilled'));
+      assert.equal(reads, 6);
+      ready = false;
+      await assert.rejects(staking.getPools(), /catching up/);
+      assert.equal(reads, 6);
+      ready = true;
+      await staking.getPools();
+      assert.equal(reads, 7);
+    });
+    await t.test('activity caches only confirmed historical wallet balances by wallet and block hash', async sub => {
+      const otherWallet = '0x' + '35'.repeat(20);
+      let blockHash: string | null = hash;
+      let now = 100_000;
+      sub.mock.method(performance, 'now', () => now);
+      sub.mock.method(repository, 'getUserRecentActivity', async (wallet: string) => [{
+        stakerAddress: wallet, blockNumber: 225, indexedBlockHash: blockHash,
+        logIndex: 0, stakedBalanceAfterRaw: '100',
+      }]);
+      const fallback = sub.mock.method(blockchain, 'getNativeBalance', async () => 99n);
+      let count = 0;
+      const results = ['0x0','0x1','0x2',null,'0x3'];
+      sub.mock.method(provider, 'send', async (method:string, args:unknown[]) => {
+        assert.equal(method, 'eth_getBalance');
+        assert.deepEqual(args[1], {blockHash,requireCanonical:true});
+        return results[count++];
+      });
+      const read = async (wallet = '0x' + '34'.repeat(20)) => {
+        const result = await staking.getRecentHistory(wallet);
+        const row = result.activities[0];
+        assert.equal('indexedBlockHash' in row, false);
+        return row.balanceAfterRaw;
+      };
+      assert.deepEqual(await Promise.all([read(),read()]), ['0','0']);
+      assert.equal(await read(), '0');
+      assert.equal(count,1);
+      assert.equal(await read(otherWallet), '1');
+      blockHash = '0x' + '12'.repeat(32);
+      assert.equal(await read(), '2');
+      now += 15_001;
+      assert.equal(await read(), null);
+      assert.equal(await read(), '3');
+      assert.equal(count, 5);
+      assert.equal(fallback.mock.callCount(), 0);
+      blockHash = null;
+      assert.equal(await read(), '99');
+      assert.equal(await read(), '99');
+      assert.equal(fallback.mock.callCount(), 2);
+    });
     await t.test('Mainnet wallet reads use the indexed boundary and recent staking logs', async sub => {
       const directory = Array.from({length: 64}, (_, i) => ({address: '0x' + (i + 1).toString(16).padStart(40,'0')}));
       const [indexed, recent, moved, exiting] = directory.map(row => row.address);
