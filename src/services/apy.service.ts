@@ -1,4 +1,5 @@
 import { ethers } from "ethers";
+import { AppError } from "../helpers/appError.helper";
 import config from "../config/app.config";
 import { ApyResult } from "../interfaces/staking.interface";
 import blockchainService from "./blockchain.service";
@@ -37,7 +38,7 @@ class ApyService {
    * Miner share (percent) of block rewards, read from the staking contract's
    * minerSplit() (storage slot 1, the value the consensus engine uses). Cached
    * for a short TTL so a batch of APY calculations costs a single RPC read;
-   * falls back to the last known value, or 70, if the read fails.
+   * only non-Mainnet networks may use a fallback after the cache expires.
    */
   public async getMinerSplit(): Promise<bigint> {
     const now = Date.now();
@@ -56,6 +57,9 @@ class ApyService {
       this.minerSplitCache = { value, timestamp: now };
       return value;
     } catch (error: any) {
+      if (Number(config.NETWORK_ID) === 1404) {
+        throw new AppError("The current mining reward split is unavailable. Please try again shortly.", 503);
+      }
       const fallback = this.minerSplitCache?.value ?? DEFAULT_MINER_SPLIT;
       logger.warn("Failed to read minerSplit from contract, using fallback", {
         error: error.message,
@@ -166,6 +170,11 @@ class ApyService {
         error: error.message,
         stack: error.stack,
       });
+      if (Number(config.NETWORK_ID) === 1404) {
+        // A missing read cannot establish zero stake or zero yield. Never
+        // include it in a cached aggregate or the wallet review.
+        throw new AppError("Pool figures are temporarily unavailable. Please try again shortly.", 503);
+      }
       return this.getDefaultApy();
     }
   }

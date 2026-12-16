@@ -1,4 +1,5 @@
 import { ethers } from "ethers";
+import config from "../config/app.config";
 import {requireMainnetIndexReady} from './indexing-status';
 import stakingRepository from "../repositories/staking.repository";
 import blockchainService from "./blockchain.service";
@@ -19,6 +20,17 @@ import { PoolStatus } from "../constants/blockchain.constants";
 import { AppError } from "../helpers/appError.helper";
 import transactionRecoveryService from "./transactionRecovery.service";
 import visibilityService from "./visibility.service";
+
+// Each pool can start up to three RPC calls on the list route. Avoid
+// launching the whole directory at once against the 20-request gateway.
+async function readPoolList<T, R>(pools: T[], read: (pool: T) => Promise<R>): Promise<R[]> {
+  if (Number(config.NETWORK_ID) !== 1404) return Promise.all(pools.map(read));
+  const rows: R[] = [];
+  for (let i = 0; i < pools.length; i += 6) {
+    rows.push(...await Promise.all(pools.slice(i, i + 6).map(read)));
+  }
+  return rows;
+}
 
 class StakingService {
   private getRejectedReasons(results: PromiseSettledResult<any>[]): string[] {
@@ -227,8 +239,12 @@ class StakingService {
   }
 
   public async getPoolAddresses(filters?: PoolQueryFilters) {
+    await requireMainnetIndexReady();
+    return this.readPoolAddresses(filters);
+  }
+
+  private async readPoolAddresses(filters?: PoolQueryFilters) {
     try {
-      await requireMainnetIndexReady();
       const [pools, latestBlock] = await Promise.all([
         stakingRepository.getAllPools(undefined, undefined, filters),
         blockchainService.getLatestBlock(),
@@ -241,20 +257,18 @@ class StakingService {
         apyService.getMinerSplit(),
       ]);
 
-      const details = await Promise.all(
-        pools.map(async (pool) => {
-          const apy = await apyService.calculateApy(
-            pool.address,
-            latestBlock,
-            globalTally,
-            minerSplit
-          );
-          return {
-            poolAddress: pool.address,
-            apy,
-          };
-        })
-      );
+      const details = await readPoolList(pools, async (pool) => {
+        const apy = await apyService.calculateApy(
+          pool.address,
+          latestBlock,
+          globalTally,
+          minerSplit
+        );
+        return {
+          poolAddress: pool.address,
+          apy,
+        };
+      });
       return { pool: details };
     } catch (error: any) {
       logger.error("Error fetching pool addresses", {
@@ -300,30 +314,28 @@ class StakingService {
         apyService.getMinerSplit(),
       ]);
 
-      const details: PoolDetail[] = await Promise.all(
-        pools.map(async (pool) => {
-          const [apy, totalStakers] = await Promise.all([
-            apyService.calculateApy(
-              pool.address,
-              latestBlock,
-              globalTally,
-              minerSplit
-            ),
-            blockchainService.getPoolTotalStakers(pool.address),
-          ]);
+      const details: PoolDetail[] = await readPoolList(pools, async (pool) => {
+        const [apy, totalStakers] = await Promise.all([
+          apyService.calculateApy(
+            pool.address,
+            latestBlock,
+            globalTally,
+            minerSplit
+          ),
+          blockchainService.getPoolTotalStakers(pool.address),
+        ]);
 
-          return {
-            poolAddress: pool.address,
-            name: pool.name || "",
-            subtitle: pool.subtitle || "",
-            status: pool.status as "active" | "inactive",
-            tags: (pool.tags || []) as PoolTag[],
-            apy,
-            totalStakers: Number(totalStakers),
-            totalStaked: apy.totalStaked,
-          };
-        })
-      );
+        return {
+          poolAddress: pool.address,
+          name: pool.name || "",
+          subtitle: pool.subtitle || "",
+          status: pool.status as "active" | "inactive",
+          tags: (pool.tags || []) as PoolTag[],
+          apy,
+          totalStakers: Number(totalStakers),
+          totalStaked: apy.totalStaked,
+        };
+      });
 
       const nextCursor = encodeCursor(
         pools,
@@ -418,6 +430,7 @@ class StakingService {
     timestamp: number;
   } | null = null;
   private readonly CACHE_TTL = 30 * 1000;
+  private globalStatsRead: ReturnType<StakingService["loadGlobalStats"]> | null = null;
 
   public async getGlobalStats() {
     await requireMainnetIndexReady();
@@ -429,6 +442,15 @@ class StakingService {
       return this.globalStatsCache.data;
     }
 
+    // Each caller verifies readiness, even while a previous read is in flight.
+    // Share only the expensive work and never retain a rejected promise.
+    this.globalStatsRead ??= this.loadGlobalStats(now).finally(() => {
+      this.globalStatsRead = null;
+    });
+    return this.globalStatsRead;
+  }
+
+  private async loadGlobalStats(now: number) {
     try {
       const activeFilters = { status: PoolStatus.ACTIVE };
 
@@ -438,7 +460,7 @@ class StakingService {
         totalPoolsCount,
         activePoolsCount,
       ] = await Promise.all([
-        this.getPoolAddresses(activeFilters),
+        this.readPoolAddresses(activeFilters),
         this.getEpochStatus(),
         stakingRepository.countPools(),
         stakingRepository.countPools(activeFilters),
@@ -636,6 +658,7 @@ class StakingService {
     cursor?: string
   ) {
     try {
+      await requireMainnetIndexReady();
       const decodedCursor = decodeCursor(
         cursor,
         PAGINATION_CONSTANTS.ACTIVE_POOLS_CURSOR_KEYS
@@ -696,6 +719,10 @@ class StakingService {
           };
         })
       );
+
+      if (Number(config.NETWORK_ID) === 1404 && historyResults.some(r => r.status === "rejected")) {
+        throw new AppError("Pool history is temporarily unavailable. Please try again shortly.", 503);
+      }
 
       const pools = historyResults
         .filter(

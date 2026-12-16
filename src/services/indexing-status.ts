@@ -1,4 +1,6 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import config from '../config/app.config';
+import logger from '../helpers/logger.helper';
 import { indexCoverage, indexingOptions, verifyCoverageBoundary } from '../indexing/canonical';
 import { verifyNetworkIdentity } from '../indexing/network-identity';
 import { loadEpochRelease } from './epoch-release';
@@ -8,9 +10,18 @@ import { Transaction } from 'sequelize';
 import { AppError } from '../helpers/appError.helper';
 import { legacyCursorKey } from '../indexing/canonical-range.persistence';
 
+class ChangingHead extends Error {}
+
 export async function getIndexingStatus() {
   try {
-    return await readIndexingStatus();
+    return await readIndexingStatus().catch(async error => {
+      if (!(error instanceof ChangingHead) || Number(config.NETWORK_ID) !== 1404) throw error;
+      // Resample past the provider's 250ms request cache. Never reuse an
+      // earlier identity check, database cursor or unconfirmed header.
+      logger.warn('Resampling Mainnet staking index', { reason: error.message });
+      await sleep(350);
+      return readIndexingStatus();
+    });
   } catch (error) {
     // Readiness is unavailable when RPC/DB/header verification fails. Keep
     // explicit application statuses, and do not expose provider/SQL details.
@@ -25,8 +36,6 @@ async function readIndexingStatus() {
     confirmations:config.INDEXER_CONFIRMATIONS,batchSize:config.INDEXER_BATCH_SIZE,concurrency:config.INDEXER_BLOCK_CONCURRENCY});
   const release=chainId===1404?await loadEpochRelease(config.GOVERNANCE_FIXTURE_MANIFEST_PATH,config.GOVERNANCE_FIXTURE_MANIFEST_HASH,chainId):null;
   await verifyNetworkIdentity(provider,chainId,config.EXPECTED_GENESIS_HASH,release?.mainnetProfile);
-  const head=await provider.getBlock('latest');
-  if(!head?.hash)throw new AppError('Canonical head is unavailable',503);
   const progress=await sequelize.transaction({isolationLevel:Transaction.ISOLATION_LEVELS.REPEATABLE_READ},async transaction=>{
     const state=await IndexerState.findByPk('last_indexed_block',{transaction});
     const indexed=state?await IndexedBlock.findByPk(state.lastBlock,{transaction}):null;
@@ -35,7 +44,17 @@ async function readIndexingStatus() {
     return {indexed:indexed?{number:indexed.blockNumber,hash:indexed.blockHash}:null,legacy:legacy?.lastBlock??null};
   });
   await verifyCoverageBoundary(progress.indexed,number=>provider.getBlock(number));
-  await verifyCoverageBoundary({number:head.number,hash:head.hash},number=>provider.getBlock(number));
+  // Check the committed watermark first. A missing or mismatched indexed
+  // block must fail immediately. Only the volatile head can be resampled.
+  const head = await provider.getBlock('latest');
+  if (!head?.hash) throw new AppError('Canonical head is unavailable', 503);
+  if (chainId === 1404 && progress.indexed && progress.indexed.number > head.number - config.INDEXER_CONFIRMATIONS) {
+    throw new ChangingHead('Head behind confirmation boundary');
+  }
+  const observed = await provider.getBlock(head.number);
+  if (observed?.hash?.toLowerCase() !== head.hash.toLowerCase()) {
+    throw new ChangingHead('Head changed during verification');
+  }
   return {...indexCoverage({scope:options.scope,fromBlock:config.INDEXER_START_BLOCK,head:head.number,confirmations:config.INDEXER_CONFIRMATIONS,
     indexedThroughBlock:progress.indexed?.number??null,legacyIndexedThroughBlock:progress.legacy}),chainId,headBlock:head.number,headHash:head.hash,observedAt:new Date().toISOString()};
 }

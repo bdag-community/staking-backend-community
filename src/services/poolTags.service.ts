@@ -1,3 +1,4 @@
+import config from "../config/app.config";
 import stakingRepository from "../repositories/staking.repository";
 import blockchainService from "./blockchain.service";
 import apyService from "./apy.service";
@@ -53,6 +54,12 @@ class PoolTagsService {
           };
         })
       );
+
+      // A missing estimate must not clear an active pool's tags or change
+      // its status. Retry the whole ranking at the next scheduled refresh.
+      if (Number(config.NETWORK_ID) === 1404 && metricsResults.some(row => row.status === "rejected")) {
+        throw new Error("Incomplete pool metrics, retaining existing pool tags and activity");
+      }
 
       let maxApy = 0;
       let maxInflow = 0n;
