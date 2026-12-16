@@ -1,4 +1,4 @@
-import { RpcReadProvider } from "./rpc-read-provider";
+import { MainnetApiReadProvider, RpcReadProvider } from "./rpc-read-provider";
 import { ethers } from "ethers";
 import { abi } from "../contract/abi.contract";
 import config from "../config/app.config";
@@ -23,11 +23,11 @@ class BlockchainService {
   private readonly contractReadTimeoutMs = 12000;
 
   constructor() {
-    this.provider = new RpcReadProvider(
-      config.RPC_URL,
-      Number(config.NETWORK_ID),
-      { staticNetwork: true, batchMaxCount: 1 }
-    );
+    this.provider = Number(config.NETWORK_ID) === 1404
+      ? new MainnetApiReadProvider(config.RPC_URL)
+      : new RpcReadProvider(config.RPC_URL, Number(config.NETWORK_ID), {
+          staticNetwork: true, batchMaxCount: 1,
+        });
     this.contract = new ethers.Contract(
       config.STAKING_CONTRACT_ADDRESS,
       abi,
@@ -51,15 +51,16 @@ class BlockchainService {
     let lastError: any;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([
           operation(),
-          new Promise<never>((_, reject) =>
-            setTimeout(
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
               () => reject(new Error("Contract read timed out")),
               this.contractReadTimeoutMs
-            )
-          ),
+            );
+          }),
         ]);
       } catch (error: any) {
         lastError = error;
@@ -73,6 +74,8 @@ class BlockchainService {
         if (attempt < maxAttempts) {
           await this.sleep(500 * attempt);
         }
+      } finally {
+        clearTimeout(timer);
       }
     }
 
@@ -102,10 +105,11 @@ class BlockchainService {
 
   public async getPoolStakerAmount(
     poolAddress: string,
-    stakerAddress: string
+    stakerAddress: string,
+    blockTag: number | "latest" = "latest"
   ): Promise<bigint> {
     return await this.withRetry(
-      () => this.contract.stakerPrincipalBDAG(stakerAddress, poolAddress),
+      () => this.contract.stakerPrincipalBDAG(stakerAddress, poolAddress, { blockTag }),
       { method: "stakerPrincipalBDAG", poolAddress, stakerAddress }
     );
   }
@@ -271,17 +275,18 @@ class BlockchainService {
 
   public async getPoolStakerYield(
     poolAddress: string,
-    stakerAddress: string
+    stakerAddress: string,
+    blockTag: number | "latest" = "latest"
   ): Promise<bigint> {
     return await this.withRetry(
-      () => this.contract.poolStakerYield(poolAddress, stakerAddress),
+      () => this.contract.poolStakerYield(poolAddress, stakerAddress, { blockTag }),
       { method: "poolStakerYield", poolAddress, stakerAddress }
     );
   }
 
-  public async getUnbondingRequests(stakerAddress: string): Promise<any[]> {
+  public async getUnbondingRequests(stakerAddress: string, blockTag: number | "latest" = "latest"): Promise<any[]> {
     return await this.withRetry(
-      () => this.contract.getUnbondingRequests(stakerAddress),
+      () => this.contract.getUnbondingRequests(stakerAddress, { blockTag }),
       { method: "getUnbondingRequests", stakerAddress }
     );
   }
