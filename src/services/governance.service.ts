@@ -94,6 +94,10 @@ export class GovernanceService {
 
   private readonly reader = new GovernanceReader(new RpcReadProvider(config.RPC_URL, undefined, { batchMaxCount: 1 }), this.registry, Number(config.NETWORK_ID), config.EXPECTED_GENESIS_HASH,
     () => loadEpochRelease(config.GOVERNANCE_FIXTURE_MANIFEST_PATH,config.GOVERNANCE_FIXTURE_MANIFEST_HASH,Number(config.NETWORK_ID)));
+  private readonly credentialReader = Number(config.NETWORK_ID) === 1404
+    ? new GovernanceReader(new MainnetApiReadProvider(config.RPC_URL), this.registry, 1404, config.EXPECTED_GENESIS_HASH,
+        () => loadEpochRelease(config.GOVERNANCE_FIXTURE_MANIFEST_PATH,config.GOVERNANCE_FIXTURE_MANIFEST_HASH,1404))
+    : this.reader;
   private readonly credentialReads = createReadSingleFlight<Awaited<ReturnType<GovernanceService["loadCredentials"]>>>(2);
 
   public getContracts() { return this.registry.toJSON(); }
@@ -112,7 +116,7 @@ export class GovernanceService {
   private async loadCredentials(wallet: string) {
     const normalized = ethers.getAddress(wallet).toLowerCase();
     const [records, pools] = await Promise.all([governanceRepository.getCredentials(normalized), governanceRepository.getCredentialPools(normalized)]);
-    const live=await this.reader.credentialsWithSources(normalized,await governanceRepository.stakingSourcePools(normalized));
+    const live=await this.credentialReader.credentialsWithSources(normalized,await governanceRepository.stakingSourcePools(normalized),config.INDEXER_CONFIRMATIONS);
     return {
       ...live,
       wallet: normalized,

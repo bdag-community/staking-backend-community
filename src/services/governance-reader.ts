@@ -7,7 +7,9 @@ import versionedClockAbi from '../contracts/generated/VersionedChainTallyReader.
 
 type BlockRef = { number: number; hash: string; timestamp?: bigint };
 type IndexedSources = { blockNumber: number; blockHash: string; pools: readonly string[] };
-type ReadContext = { head: BlockRef; calls: Map<string, Promise<unknown>>; boundaries: Map<number, string>; epochRelease: EpochRelease | null };
+type Confirmed = { indexed: number; confirmations: number };
+type ReadContext = { head: BlockRef; confirmed?: Confirmed; calls: Map<string, Promise<unknown>>; boundaries: Map<number, string>; epochRelease: EpochRelease | null };
+type EpochBounds = {epoch:bigint;version:bigint;start:bigint;end:bigint;duration:bigint};
 type EpochCheck = { definition: ContractDefinition; epoch: bigint };
 type Chamber = { status: 'not-configured' } | { status: 'not-ready'; address: string; pools: string[]; epoch: number } | {
  status: 'ready'; address: string; epoch: number; sourceEpoch: number; expiresAfterEpoch: number; expiresAt: string;
@@ -46,8 +48,46 @@ export class GovernanceReader {
   if ((await this.block(head.number))?.hash !== head.hash) throw new AppError('Governance snapshot changed during reads', 503);
  }
 
- private async context(): Promise<ReadContext> {
-  const context: ReadContext = { head: await this.head(), calls: new Map(), boundaries: new Map(), epochRelease: await this.epochRelease() };
+ // A confirmation offset cannot extend the existing 256-block live history
+ // limit. Keep the head age and future skew aligned with the Mainnet gateway.
+ private checkTip(tip: BlockRef, { indexed, confirmations }: Confirmed) {
+  const now = BigInt(Math.floor(Date.now()/1000));
+  if (tip.timestamp === undefined || tip.timestamp < now - 45n || tip.timestamp > now + 15n)
+   throw new AppError('Voting head is stale or invalid', 503);
+  if (!Number.isSafeInteger(confirmations) || confirmations < 64 || !Number.isSafeInteger(indexed) ||
+      indexed < 0 || tip.number - indexed < confirmations || tip.number - indexed > 256)
+   throw new AppError('Voting source index is not caught up', 503);
+ }
+
+ private async verifiedClock(release: EpochRelease, block: string) {
+  const [code, source] = await Promise.all([
+   this.provider.send('eth_getCode', [release.reader, block]),
+   this.provider.send('eth_call', [{to: release.reader, data: ethers.id('clockSource()').slice(0,10)}, block]),
+  ]);
+  if (typeof code !== 'string' || !ethers.isHexString(code) || code === '0x' ||
+      ethers.keccak256(code).toLowerCase() !== release.codeHash.toLowerCase())
+   throw new AppError('Voting clock runtime does not match the release', 503);
+  if (typeof source !== 'string' || source.toLowerCase() !== ethers.zeroPadValue(release.stakingSource, 32).toLowerCase())
+   throw new AppError('Voting clock source mismatch', 503);
+ }
+
+ private async context(confirmed?: Confirmed): Promise<ReadContext> {
+  const [tip, epochRelease] = await Promise.all([this.head(), this.epochRelease()]);
+  if (confirmed) {
+   this.checkTip(tip, confirmed);
+   if (!epochRelease?.mainnetProfile) throw new AppError('Confirmed voting release unavailable', 503);
+   const height = tip.number - confirmed.confirmations;
+   // All checks must succeed before trusting the pinned contract or the event tail.
+   const [anchor] = await Promise.all([
+    this.block(height),
+    verifyMainnetCanonicalHistory(epochRelease.mainnetProfile, (method, params) => this.provider.send(method, params)),
+    this.verifiedClock(epochRelease, ethers.toQuantity(height)),
+    this.verifiedClock(epochRelease, 'latest'),
+   ]);
+   if (!anchor || anchor.timestamp === undefined) throw new AppError('Confirmed voting block unavailable', 503);
+   return { head: anchor, confirmed, calls: new Map(), boundaries: new Map(), epochRelease };
+  }
+  const context: ReadContext = { head: tip, calls: new Map(), boundaries: new Map(), epochRelease };
   if (context.epochRelease) {
    if(context.epochRelease.mainnetProfile)await verifyMainnetCanonicalHistory(context.epochRelease.mainnetProfile,(method,params)=>this.provider.send(method,params));
    const code = await this.provider.send('eth_getCode', [context.epochRelease.reader, ethers.toQuantity(context.head.number)]);
@@ -98,7 +138,12 @@ export class GovernanceReader {
     if (await this.call<bigint>(context, definition, 'currentEpoch', [], true) !== epoch) throw new AppError('Voting period changed during the read. Refresh current power.', 503);
    }),
   ]);
-  await this.identity();
+  if (context.confirmed) {
+   const tip = await this.head();
+   this.checkTip(tip, context.confirmed);
+   if (tip.number - context.head.number < context.confirmed.confirmations)
+    throw new AppError('Voting confirmations changed during reads', 503);
+  } else await this.identity();
  }
 
  private async discover(context: ReadContext, wallet: string, indexed: IndexedSources) {
@@ -151,8 +196,8 @@ export class GovernanceReader {
   return sources;
  }
 
- async credentialsWithSources(wallet: string, indexed: IndexedSources) {
-  const context = await this.context();
+ async credentialsWithSources(wallet: string, indexed: IndexedSources, confirmations = 64) {
+  const context = await this.context(this.chainId===1404 ? { indexed: indexed.blockNumber, confirmations } : undefined);
   const { sources } = await this.discover(context, wallet, indexed);
   return this.readCredentials(context, wallet, sources.pools, sources.activeVotingEpoch);
  }
@@ -162,30 +207,49 @@ export class GovernanceReader {
  }
 
  private async readCredentials(context: ReadContext, wallet: string, discoveredPools: readonly string[], discoveryEpoch?: number) {
+  const liveChecks: (() => Promise<void>)[] = [];
   const readChamber = async (key: 'mining' | 'staking', kind: 'miningCredential' | 'stakingCredential'): Promise<{ chamber: Chamber; clock?: EpochCheck }> => {
    const definition = this.registry.at(context.head.number).find(item => item.kind === kind);
+   if (context.confirmed && definition?.address !== context.epochRelease!.mainnetProfile!.contracts[kind]?.toLowerCase())
+    throw new AppError('Confirmed credential binding changed', 503);
    if (!definition) return { chamber: { status: 'not-configured' } };
    const read = <T>(method: string, args: readonly unknown[] = []) => this.call<T>(context, definition, method, args);
    const [epoch, ready, registered] = await Promise.all([read<bigint>('currentEpoch'), read<boolean>('votingReady'), key === 'staking' ? read<string[]>('poolsOf', [wallet]) : Promise.resolve([])]);
    const activeVotingEpoch = Number(epoch), clock = { definition, epoch };
    if (key === 'staking' && discoveryEpoch !== undefined && activeVotingEpoch !== discoveryEpoch) throw new AppError('Voting period changed while discovering sources. Refresh current power.', 503);
    const pools = key === 'staking' ? [...new Set([...registered, ...discoveredPools].map(value => ethers.getAddress(value).toLowerCase()))].sort() : [];
+   if (context.confirmed && pools.length > 200) throw new AppError('Voting source pool count exceeds the supported contract limit', 503);
    if (!ready) return { chamber: { status: 'not-ready', address: definition.address, pools, epoch: activeVotingEpoch }, clock };
    const delegate = await read<string>('delegateAt', [wallet, epoch]);
    const voteParams = delegate.toLowerCase() === wallet.toLowerCase() && pools.length > 0
     ? ethers.AbiCoder.defaultAbiCoder().encode(['address[]', 'address[][]'], [[wallet], [pools]]) : '0x';
-   const [rawWeight, votes, total, claimed, isDelegate, duration, genesis] = await Promise.all([
+   const [rawWeight, votes, total, claimed, isDelegate, duration, genesis, pinnedBounds] = await Promise.all([
     read<bigint>('rawWeightOf', [wallet, epoch, pools]), read<bigint>('getVotes', [wallet, epoch, voteParams]), read<bigint>('totalSupplyAt', [epoch]),
     read<bigint>('balanceOf(address,uint256)', [wallet, epoch]), read<boolean>('isDelegate', [wallet, epoch]), read<bigint>('epochDuration'), read<bigint>('genesisTime'),
+    context.confirmed ? this.clockCall<EpochBounds>(context, 'epochBounds', [epoch]) : undefined,
    ]);
    if (rawWeight > total || votes > total) throw new AppError('Credential reward weight is inconsistent', 503);
    let expiresAt = genesis + (epoch + 1n) * duration;
    if (context.epochRelease) {
-    const bounds = await this.clockCall<{epoch:bigint;version:bigint;start:bigint;end:bigint;duration:bigint}>(context,'epochBounds',[epoch]);
+    const bounds = pinnedBounds ?? await this.clockCall<EpochBounds>(context,'epochBounds',[epoch]);
     if ([bounds.epoch,bounds.version,bounds.start,bounds.end,bounds.duration].some(value=>typeof value!=='bigint'||value<0n||value>(1n<<64n)-1n) ||
      bounds.epoch!==epoch || bounds.version===0n || bounds.duration!==duration || bounds.start<genesis || duration<=0n || bounds.end-bounds.start!==duration ||
      context.head.timestamp===undefined || context.head.timestamp>=bounds.end) throw new AppError('Invalid voting clock epoch metadata',503);
     expiresAt=bounds.end;
+   }
+   if (context.confirmed) {
+    // Earned power is finalized for the previous epoch. Receipts and registered
+    // pools can still change. Never offer a stale receipt or combine two states.
+    liveChecks.push(async () => {
+     const [balance, poolsNow, stillReady] = await Promise.all([
+      this.call<bigint>(context,definition,'balanceOf(address,uint256)',[wallet,epoch],true),
+      key === 'staking' ? this.call<string[]>(context,definition,'poolsOf',[wallet],true) : [],
+      this.call<boolean>(context,definition,'votingReady',[],true),
+     ]);
+     if (!stillReady || balance !== claimed || poolsNow.length !== registered.length ||
+         poolsNow.some((p,i)=>p !== registered[i]) || expiresAt <= BigInt(Math.floor(Date.now()/1000)))
+      throw new AppError('Voting state changed while confirming. Refresh current power.', 503);
+    });
    }
    const claimableWeight = rawWeight > claimed ? rawWeight - claimed : 0n;
    return { chamber: { status: 'ready', address: definition.address, epoch: activeVotingEpoch, sourceEpoch: Math.max(0, activeVotingEpoch - 1), expiresAfterEpoch: activeVotingEpoch + 1,
@@ -195,6 +259,7 @@ export class GovernanceReader {
   const [mining, staking] = await Promise.all([readChamber('mining', 'miningCredential'), readChamber('staking', 'stakingCredential')]);
   const clocks = [mining.clock, staking.clock].filter((clock): clock is EpochCheck => clock !== undefined);
   if (clocks.some(clock => clock.epoch !== clocks[0].epoch)) throw new AppError('Voting chambers disagree on the active epoch', 503);
+  if (liveChecks.length) await Promise.all(liveChecks.map(check => check()));
   await this.finish(context, clocks);
   const epoch = clocks[0] ? Number(clocks[0].epoch) : undefined;
   return { interfaceVersion: '1' as const, status: 'ready' as const, chainId: this.chainId, genesisHash: this.genesis?.toLowerCase(), blockNumber: context.head.number, blockHash: context.head.hash,
