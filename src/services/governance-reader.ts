@@ -146,10 +146,42 @@ export class GovernanceReader {
   } else await this.identity();
  }
 
+ // Confirmed Mainnet only. Validate the complete set before dispatching any
+ // wallet calls. The fixed-block cache is shared with discover/readCredentials.
+ private async confirmedBoundary(context: ReadContext, wallet: string, indexed: IndexedSources, tails: ContractDefinition[]) {
+  const profile = context.epochRelease!.mainnetProfile!;
+  const active = this.registry.at(context.head.number);
+  const credential = (kind: 'miningCredential' | 'stakingCredential') => {
+   const matches = active.filter(item => item.kind === kind);
+   if (matches.length !== 1 || matches[0].address !== profile.contracts[kind].toLowerCase())
+    throw new AppError('Confirmed credential binding changed', 503);
+   return matches[0];
+  };
+  const mining = credential('miningCredential'), staking = credential('stakingCredential');
+  const legacy = tails.find(item => item.address === profile.legacyStakingProxy.toLowerCase());
+  const source = tails.find(item => item.address === profile.stakingProxy.toLowerCase());
+  if (tails.length !== 2 || legacy?.version !== 'v1' || legacy.fromBlock !== 0 || legacy.toBlock !== undefined ||
+      !source || source.version === 'v1' || source.toBlock !== undefined || source.fromBlock > indexed.blockNumber ||
+      source.address !== context.epochRelease!.activeStakingSource?.toLowerCase())
+   throw new AppError('Confirmed staking source binding changed', 503);
+
+  const [boundary] = await Promise.all([
+   this.block(indexed.blockNumber),
+   this.call<bigint>(context, source, 'poolTotalShares', [wallet]),
+   this.call<bigint>(context, mining, 'currentEpoch'), this.call<boolean>(context, mining, 'votingReady'),
+   this.call<bigint>(context, staking, 'currentEpoch'), this.call<boolean>(context, staking, 'votingReady'),
+   this.call<string[]>(context, staking, 'poolsOf', [wallet]),
+  ]);
+  return boundary;
+ }
+
  private async discover(context: ReadContext, wallet: string, indexed: IndexedSources) {
   const { head } = context;
   if (indexed.blockNumber < 0 || indexed.blockNumber > head.number || head.number - indexed.blockNumber > 256) throw new AppError('Voting source index is not caught up', 503);
-  const boundary = await this.block(indexed.blockNumber);
+  const tails = this.registry.contracts.filter(item => item.kind === 'staking');
+  const boundary = context.confirmed
+   ? await this.confirmedBoundary(context, wallet, indexed, tails)
+   : await this.block(indexed.blockNumber);
   if (!boundary || boundary.hash !== indexed.blockHash.toLowerCase()) throw new AppError('Voting source boundary changed on the canonical chain', 503);
   context.boundaries.set(boundary.number, boundary.hash);
   const pools = new Set<string>();
@@ -158,9 +190,9 @@ export class GovernanceReader {
    if (value !== ethers.ZeroAddress) pools.add(ethers.getAddress(value).toLowerCase());
   };
   indexed.pools.forEach(add);
-  for (const definition of this.registry.contracts.filter(item => item.kind === 'staking')) {
+  const scan = async (definition: ContractDefinition) => {
    const fromBlock = Math.max(indexed.blockNumber + 1, definition.fromBlock), toBlock = Math.min(head.number, definition.toBlock ?? head.number);
-   if (fromBlock > toBlock) continue;
+   if (fromBlock > toBlock) return;
    const iface = new ethers.Interface(eventAbiFor('staking', definition.version));
    const events = ['Staked', 'Unstaked', 'Redelegated', 'StakeReallocated'].flatMap(name => { const event = iface.getEvent(name); return event ? [event.topicHash] : []; });
    if (!events.length) throw new AppError('Voting source event interface is unavailable', 503);
@@ -177,7 +209,11 @@ export class GovernanceReader {
     if (!event || String(event.args.staker).toLowerCase() !== wallet.toLowerCase()) throw new AppError('Voting source event evidence is invalid', 503);
     for (const field of ['pool', 'fromPool', 'toPool']) if (event.args[field] !== undefined) add(event.args[field]);
    }
-  }
+  };
+  // Keep archive requests separate from regular reads. Mainnet's validated
+  // pair caps parallelism at two. Other networks retain serial discovery.
+  if (context.confirmed) await Promise.all(tails.map(scan));
+  else for (const tail of tails) await scan(tail);
   const definition = this.registry.at(head.number).find(item => item.kind === 'stakingCredential');
   const activeSource = context.epochRelease?.activeStakingSource?.toLowerCase();
   const staking = this.registry.at(head.number).find(item => item.kind === 'staking'

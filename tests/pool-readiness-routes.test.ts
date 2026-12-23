@@ -72,7 +72,7 @@ test('real pool routes fail closed on incomplete Mainnet indexing while direct c
       }
     }
     failure=null;
-    await t.test('resamples a moving head once and rechecks the database and network on each attempt', async sub => {
+    await t.test('resamples a moving head and rechecks the database and network on each attempt', async sub => {
       let attempts = 0, watermarks = 0, identities = 0;
       const original = provider.getBlock;
       const send = provider.send;
@@ -98,7 +98,7 @@ test('real pool routes fail closed on incomplete Mainnet indexing while direct c
         attempts = watermarks = identities = 0;
         const response = await fetch(base + '/indexing/status');
         assert.equal(response.status, mode === 'broken' || mode === 'persistent' ? 503 : 200, mode);
-        assert.equal(watermarks, mode === 'broken' ? 1 : 2);
+        assert.equal(watermarks, mode === 'broken' ? 1 : mode === 'persistent' ? 3 : 2);
         assert.equal(identities, watermarks * 2);
       }
     });

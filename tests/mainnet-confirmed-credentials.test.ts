@@ -60,9 +60,11 @@ function fixture() {
    return abi.encodeFunctionResult(tx.fragment,[byMethod[tx.name]]);
   },
  };
- const reader=new GovernanceReader(provider as any,registry,1404,profile.genesisHash,async()=>state.release);
- const get=()=>reader.credentialsWithSources(wallet,{blockNumber:state.indexed,blockHash:hash(state.indexed),pools:state.indexedPools},state.confirmations);
- return {get,state};
+ const get=(bindings=registry)=>{
+  const reader=new GovernanceReader(provider as any,bindings,1404,profile.genesisHash,async()=>state.release);
+  return reader.credentialsWithSources(wallet,{blockNumber:state.indexed,blockHash:hash(state.indexed),pools:state.indexedPools},state.confirmations);
+ };
+ return {get,state,provider,registry};
 }
 
 test('Credential values and both log tails use one confirmed block despite an unstable tip',async()=>{
@@ -136,5 +138,84 @@ test('Confirmed receipt eligibility remains separate from delegation', async () 
   assert.equal(staking.votes,target === wallet ? '5' : '0');
   assert.equal(staking.rawWeight,'5');
   assert.equal(staking.receipt.claimableWeight,'3');
+ }
+});
+
+test('Confirmed discovery batches fixed inputs once, then both archive tails, then fresh checks', async () => {
+ const {get, state, provider} = fixture();
+ const send = provider.send;
+ const waves: string[][] = [];
+ let pending: string[] | undefined;
+ const pools = [ethers.getAddress('0x'+'cc'.repeat(20)), ethers.getAddress('0x'+'bb'.repeat(20))];
+ provider.send = async (method, params) => {
+  // Record requests dispatched together without timers or a transport.
+  if (!pending) {
+   pending = [];
+   waves.push(pending);
+   queueMicrotask(() => { pending = undefined; });
+  }
+  let name = method;
+  if (method === 'eth_getBlockByNumber' && Number(params[0]) === state.indexed) name = 'boundary';
+  if (method === 'eth_call') {
+   const call = abi.parseTransaction(params[0]) ?? staking.parseTransaction(params[0]);
+   if (call) name = (params[1] === 'latest' ? 'live:' : '') + call.name;
+  }
+  pending.push(name);
+  const result = await send(method, params);
+  if (method !== 'eth_getLogs') return result;
+  const index = params[0].address === state.release!.mainnetProfile!.stakingProxy.toLowerCase() ? 1 : 0;
+  const event = staking.encodeEventLog('Staked',[wallet,1n,pools[index]]);
+  return [{ ...event, address:params[0].address, blockNumber:params[0].toBlock }];
+ };
+ const result = await get();
+ assert.equal(waves.length,9);
+ assert.equal(waves.flat().length,49);
+ const start = waves.findIndex(w => w.includes('boundary'));
+ assert.deepEqual(waves[start].slice().sort(), ['boundary','poolTotalShares','currentEpoch','currentEpoch','votingReady','votingReady','poolsOf'].sort());
+ assert.deepEqual(waves[start+1], ['eth_getLogs','eth_getLogs']);
+ assert.deepEqual(waves[start+2], ['delegateAt','delegateAt']);
+ assert.equal(waves.flat().filter(name=>name==='currentEpoch').length,2);
+ assert.equal(waves.flat().filter(name=>name==='live:currentEpoch').length,2);
+ assert.equal(waves.flat().filter(name=>name==='live:poolsOf').length,1);
+ assert.equal(result.staking.status,'ready');
+ if (result.staking.status === 'ready') assert.deepEqual(result.staking.pools,[wallet,...pools].map(p=>p.toLowerCase()).sort());
+});
+
+test('Wrong or ambiguous roles and extra staking tails fail before wallet reads', async () => {
+ for (const change of ['mc','sc','v1','v2','duplicate','extra','missing','wrong-abi']) {
+  const {get, state, provider, registry} = fixture();
+  const defs = registry.toJSON();
+  const other = '0x'+'bb'.repeat(20);
+  if (change === 'duplicate' || change === 'extra') {
+   defs.push({ ...defs.find(d=>d.version===(change==='extra'?'v2':'mc'))!, version:'unexpected', address:other });
+  } else if (change === 'missing') defs.splice(defs.findIndex(d=>d.version==='sc'),1);
+  else if (change === 'wrong-abi') defs.find(d=>d.version==='v1')!.version='wrong';
+  else defs.find(d=>d.version===change)!.address=other;
+  const send = provider.send;
+  let walletReads = 0;
+  provider.send = async (method, params) => {
+   if (method === 'eth_call' && params[0].to !== state.release!.reader) walletReads++;
+   return send(method,params);
+  };
+  await assert.rejects(get(new ContractRegistry(defs)), /binding/i);
+  assert.equal(walletReads,0);
+  assert.deepEqual(state.ends,[]);
+ }
+});
+
+test('Bad initial boundary blocks archive scans and either malformed tail fails closed', async () => {
+ for (const fail of ['boundary','v1','v2']) {
+  const {get, state, provider, registry} = fixture();
+  const send = provider.send;
+  provider.send = async (method, params) => {
+   const result = await send(method,params);
+   if (fail === 'boundary' && method === 'eth_getBlockByNumber' && Number(params[0]) === state.indexed)
+    return {...result,hash:hash(1)};
+   if (method === 'eth_getLogs' && params[0].address === registry.contracts.find(d=>d.version===fail)!.address)
+    return [{removed:true}];
+   return result;
+  };
+  await assert.rejects(get(), /boundary changed|event evidence/);
+  assert.equal(state.ends.length,fail === 'boundary' ? 0 : 2);
  }
 });
