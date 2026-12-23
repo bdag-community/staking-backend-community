@@ -88,6 +88,13 @@ test('census pins the newest indexed canonical confirmed block, skips future del
       { wallet: operator, pool: operator }, { wallet: migrated, pool: oldPool },
       { wallet: migrated, pool: destinationPool },
     ].sort((a,b) => `${a.wallet}:${a.pool}`.localeCompare(`${b.wallet}:${b.pool}`)));
+    assert.equal(await sources.eligibilityBoundary(82, 290), hash('8'));
+    assert.equal(await sources.eligibilityBoundary(83, 290), null);
+    await assert.rejects(sources.eligibilityBoundary(82, 291), /caught up/);
+    const scoped = await new GovernanceRepository().eligibilityCensus(7, 100, { version: 'v4', activationBlock: 83 });
+    assert.ok(!scoped.stakingSources.includes(newStaker));
+    assert.ok(scoped.stakingSourcePools.some(item => item.wallet === operator && item.pool === operator));
+    assert.deepEqual(scoped.stakingSourcePools.filter(item => item.wallet === migrated).map(item => item.pool).sort(), [oldPool, destinationPool]);
     assert.ok(!complete.stakingSources.includes(futureOperator));
     assert.ok(!complete.stakingSourcePools.some(item => item.pool === ethersZero));
     await ContractEvent.create({ txHash: hash('f'), logIndex: 0, blockNumber: 85, blockHash: hash('8'), contractAddress: staking, contractVersion: 'v4', eventName: 'DelegationChanged', payload: { __contractKind: 'wrong', account: staking, newDelegate: delegate, effectiveCredentialEpoch: '7' } });
