@@ -125,10 +125,44 @@ async function produce(source: Source, epoch: number) {
 }
 
 class ChangedSnapshot extends AppError {}
+class ReplacedTip extends AppError {}
+
+// Only a replacement of the sampled tip can be retried. Never reuse reads from
+// that attempt. Keep both passes inside the round API's 10-second fetch budget.
+async function qualify(source: Source, snapshot: Snapshot, now: () => number) {
+  const budget = 9_000;
+  const deadline = now() + budget;
+  const expired = () => unavailable('Eligibility verification deadline reached');
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(expired()), budget);
+    timer.unref();
+  });
+  const checkTime = () => {
+    if (now() >= deadline) throw expired();
+  };
+  const bounded = { ...source, read: async (method: string, params: unknown[]) => {
+    checkTime();
+    const value = await source.read(method, params);
+    checkTime();
+    return value;
+  }};
+  try {
+    try {
+      return await Promise.race([verifyOnce(bounded, snapshot), timeout]);
+    } catch (error) {
+      if (!(error instanceof ReplacedTip)) throw error;
+      if (deadline - now() < 3_000) throw expired();
+      return await Promise.race([verifyOnce(bounded, snapshot), timeout]);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // A voting epoch uses finalized earnings from the previous epoch. Recheck the
 // current chain, epoch, deployment, indexed block and both totals on every hit.
-async function qualify(source: Source, snapshot: Snapshot) {
+async function verifyOnce(source: Source, snapshot: Snapshot) {
   const rpc = rpcFor(source.read);
   const { blockNumber, blockHash, epoch, manifestHash } = snapshot.provenance;
   const head = await rpc.head();
@@ -147,7 +181,9 @@ async function qualify(source: Source, snapshot: Snapshot) {
     if (ready !== true || total !== BigInt(snapshot.eligibleTotals[chamber])) throw new ChangedSnapshot('Eligibility supply changed', 503);
   }));
   const [last, current] = await Promise.all([rpc.head(), rpc.block(head)]);
-  if (last < blockNumber + source.confirmations || current?.hash !== tip?.hash) throw unavailable('Eligibility chain changed during verification');
+  if (last < blockNumber + source.confirmations) throw unavailable('Eligibility confirmation depth changed');
+  if (!current || !tip) throw unavailable('Invalid eligibility header');
+  if (current.hash !== tip.hash) throw new ReplacedTip('Eligibility tip changed during verification', 503);
   await requireEpoch(source, rpc, epoch, last);
   return snapshot;
 }
@@ -165,7 +201,7 @@ export class MainnetEligibility {
   private checking?: { epoch: number; digest: string; request: Promise<Snapshot> };
   private retryAfter = 0;
 
-  constructor(private readonly reportFailure: (reason: string) => void, private readonly now = Date.now) {}
+  constructor(private readonly reportFailure: (reason: string) => void, private readonly now = () => performance.now()) {}
 
   async get(epoch: number, source: Source): Promise<Snapshot> {
     if (!Number.isSafeInteger(epoch) || epoch <= 0 || !Number.isSafeInteger(source.confirmations) || source.confirmations < 64) {
@@ -184,7 +220,7 @@ export class MainnetEligibility {
 
   private async check(epoch: number, source: Source): Promise<Snapshot> {
     if (this.cached?.provenance.epoch === epoch && this.cached.provenance.manifestHash === source.digest) {
-      try { return await qualify(source, this.cached); }
+      try { return await qualify(source, this.cached, this.now); }
       catch (error) { if (error instanceof ChangedSnapshot) this.cached = undefined; throw error; }
     }
     const rpc = rpcFor(source.read);
@@ -204,7 +240,7 @@ export class MainnetEligibility {
       return value;
     }};
     this.job = produce(bounded, epoch)
-      .then(snapshot => qualify(bounded, snapshot))
+      .then(snapshot => qualify(bounded, snapshot, this.now))
       .then(snapshot => { signal.throwIfAborted(); this.cached = snapshot; })
       .catch(error => {
         this.retryAfter = this.now() + 15_000;
