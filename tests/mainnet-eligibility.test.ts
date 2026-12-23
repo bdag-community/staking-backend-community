@@ -176,3 +176,83 @@ test('Mainnet refuses shallow confirmations and a rollover during build', async 
   assert.match(state.errors[0], /current voting epoch/);
   await assert.rejects(get(45), /unavailable/);
 });
+
+async function movingTip() {
+  const ctx = fixture();
+  await ctx.warm();
+  const { source, state } = ctx;
+  const original = source.read;
+  const samples: number[] = [];
+  const tipReads = new Map<number, number>();
+  const movement = { changes: 1, afterChange: () => {} };
+  const boundary = source.indexedHash;
+  source.indexedHash = async () => { samples.push(state.head); return boundary(); };
+  source.read = async (method, params) => {
+    const value = await original(method, params);
+    if (method !== 'eth_getBlockByNumber' || Number(params[0]) !== state.head) return value;
+    const count = (tipReads.get(state.head) ?? 0) + 1;
+    tipReads.set(state.head, count);
+    if (count === 2 && movement.changes-- > 0) {
+      state.head += 3;
+      movement.afterChange();
+      return { ...(value as object), hash: ethers.id('new canonical tip') };
+    }
+    return value;
+  };
+  return { ...ctx, samples, movement };
+}
+
+test('A replaced tip triggers one shared, full verification against a fresh head', async () => {
+  const { get, samples, state } = await movingTip();
+  const initial = state.head;
+  const [a, b] = await Promise.all([get(), get()]);
+  assert.equal(a,b);
+  assert.deepEqual(samples, [initial, initial + 3]);
+  assert.equal(a.provenance.blockHash, hash);
+  assert.equal(state.censuses, 1);
+});
+
+test('Persistent tip changes and an exhausted read budget fail closed', async () => {
+  const unstable = await movingTip();
+  unstable.movement.changes = 10;
+  await assert.rejects(unstable.get(), /tip changed/);
+  assert.equal(unstable.samples.length, 2);
+  const slow = await movingTip();
+  slow.movement.afterChange = () => { slow.state.now += 9_500; };
+  await assert.rejects(slow.get(), /deadline/);
+  assert.equal(slow.samples.length, 1);
+});
+
+test('Retry never carries forward the first verification or serves a changed snapshot', async () => {
+  type State = ReturnType<typeof fixture>['state'];
+  for (const change of [
+    (s: State) => { s.index = ethers.id('rewind'); },
+    (s: State) => { s.branch = ethers.id('reorg'); },
+    (s: State) => { s.head = block + 63; },
+    (s: State) => { s.total++; },
+    (s: State) => { s.ready = false; },
+    (s: State) => { s.commitment = ethers.ZeroHash; },
+    (s: State) => { s.epoch++; },
+    (s: State) => { s.version = ethers.ZeroAddress; },
+  ]) {
+    const { get, movement, state } = await movingTip();
+    movement.afterChange = () => change(state);
+    await assert.rejects(get(45));
+    assert.equal(state.censuses, 1);
+  }
+});
+
+test('Loss of confirmation depth and malformed tip evidence never initiate another sample', async () => {
+  for (const loseDepth of [true, false]) {
+    const { source, get, samples, state } = await movingTip();
+    const read = source.read;
+    let heads = 0;
+    source.read = async (method, params) => {
+      if (method === 'eth_blockNumber' && ++heads === 2 && loseDepth) return ethers.toQuantity(block + 63);
+      if (method === 'eth_getBlockByNumber' && Number(params[0]) === state.head && !loseDepth) return null;
+      return read(method,params);
+    };
+    await assert.rejects(get(), loseDepth ? /confirmation/ : /Invalid eligibility header/);
+    assert.equal(samples.length, 1);
+  }
+});
