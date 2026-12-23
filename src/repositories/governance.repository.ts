@@ -1,4 +1,5 @@
 import { Op, Transaction } from "sequelize";
+import type { StakingScope } from "../services/mainnet-eligibility";
 import { ethers } from "ethers";
 import sequelize from "../models/db.model";
 import {
@@ -128,8 +129,23 @@ export class GovernanceRepository {
     await Activation.upsert({ key: "current", armed, armedAt, observedBlock });
   }
 
+  /** Revalidate the frozen snapshot without loading its source rows again. */
+  public async eligibilityBoundary(blockNumber: number, confirmedHead: number): Promise<string | null> {
+    return sequelize.transaction({ isolationLevel: Transaction.ISOLATION_LEVELS.REPEATABLE_READ }, async transaction => {
+      const [watermark, latest, original] = await Promise.all([
+        IndexerState.findByPk("last_indexed_block", { transaction }),
+        IndexedBlock.findOne({ where: { blockNumber: { [Op.lte]: confirmedHead } }, order: [["blockNumber", "DESC"]], transaction }),
+        IndexedBlock.findOne({ where: { blockNumber }, transaction }),
+      ]);
+      if (!watermark || !latest || Number(watermark.lastBlock) < latest.blockNumber || confirmedHead - latest.blockNumber > 200) {
+        throw new AppError("Indexed eligibility evidence is not caught up", 503);
+      }
+      return original?.blockHash ?? null;
+    });
+  }
+
   /** Canonical, indexed additions to the immutable private-fixture census. */
-  public async eligibilityCensus(epoch: number, confirmedHead: number): Promise<{ blockNumber: number; blockHash: string; miningSources: string[]; stakingSources: string[]; stakingSourcePools: Array<{ wallet: string; pool: string }>; delegationSources: { mining: string[]; staking: string[] } }> {
+  public async eligibilityCensus(epoch: number, confirmedHead: number, scope?: StakingScope): Promise<{ blockNumber: number; blockHash: string; miningSources: string[]; stakingSources: string[]; stakingSourcePools: Array<{ wallet: string; pool: string }>; delegationSources: { mining: string[]; staking: string[] } }> {
     return sequelize.transaction({ isolationLevel: Transaction.ISOLATION_LEVELS.REPEATABLE_READ }, async transaction => {
       const [watermark, canonicalBlock] = await Promise.all([
         IndexerState.findByPk("last_indexed_block", { transaction }),
@@ -141,7 +157,9 @@ export class GovernanceRepository {
         Credential.findAll({ where: { credentialEpoch: epoch, blockNumber: { [Op.lte]: throughBlock } }, attributes: ["wallet", "kind"], transaction }),
         CredentialPool.findAll({ where: { blockNumber: { [Op.lte]: throughBlock } }, attributes: ["wallet", "poolAddress", "kind"], transaction }),
         PoolAddress.findAll({ where: { firstSeenBlock: { [Op.lte]: throughBlock } }, attributes: ["address"], transaction }),
-        StakingActivity.findAll({ where: { blockNumber: { [Op.lte]: throughBlock } }, attributes: ["stakerAddress", "poolAddress", "fromPoolAddress", "toPoolAddress"], transaction }),
+        StakingActivity.findAll({ where: scope
+          ? { contractVersion: scope.version, blockNumber: { [Op.between]: [scope.activationBlock, throughBlock] } }
+          : { blockNumber: { [Op.lte]: throughBlock } }, attributes: ["stakerAddress", "poolAddress", "fromPoolAddress", "toPoolAddress"], transaction }),
         ContractEvent.findAll({ where: { eventName: "DelegationChanged", blockNumber: { [Op.lte]: throughBlock } }, attributes: ["payload"], transaction }),
       ]);
       if (Number(watermark.lastBlock) < throughBlock) throw new AppError("Indexed eligibility evidence is not caught up", 503);
