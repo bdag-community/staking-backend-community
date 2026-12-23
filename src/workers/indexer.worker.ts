@@ -18,6 +18,8 @@ import { verifyNetworkIdentity } from "../indexing/network-identity";
 import { loadEpochRelease } from '../services/epoch-release';
 import { nextIndexBlock, verifyIndexingBoundary } from '../indexing/start-boundary';
 
+const BLOCK_POLL_MS = 10_000;
+
 interface CollectedStakingActivities {
   activities: Record<string, unknown>[];
   observations: CanonicalRangeObservation[];
@@ -128,21 +130,7 @@ class Indexer {
   private async pollNewBlocks(): Promise<void> {
     const poll = async () => {
       try {
-        await this.verifyIdentity();
-        await this.reconcileCanonicalHistory();
-        const lastBlock = await stakingRepository.getLatestIndexedBlock();
-        const currentBlock = await this.confirmedHead();
-
-        if (currentBlock > lastBlock) {
-          const fromBlock = lastBlock + 1;
-          logger.info(`Polling: indexing from ${fromBlock} to ${currentBlock}`);
-
-          for(let from=fromBlock;from<=currentBlock;from+=this.options.batchSize){
-            await this.persistRange(await this.collectRange(from,Math.min(currentBlock,from+this.options.batchSize-1)));
-          }
-        }
-
-        await this.indexUnresolvedTransactions();
+        await this.pollOnce();
       } catch (error: any) {
         logger.error("Error in block polling:", {
           message: error.message,
@@ -150,9 +138,40 @@ class Indexer {
           sql: error.sql,
         });
       }
-      setTimeout(poll, 10000);
+      setTimeout(poll, BLOCK_POLL_MS);
     };
     poll();
+  }
+
+  private async pollConfirmedBlocks(): Promise<boolean> {
+    await this.verifyIdentity();
+    const rewound = await this.reconcileCanonicalHistory();
+    const lastBlock = await stakingRepository.getLatestIndexedBlock();
+    const currentBlock = await this.confirmedHead();
+    if (currentBlock > lastBlock) {
+      const fromBlock = lastBlock + 1;
+      logger.info(`Polling: indexing from ${fromBlock} to ${currentBlock}`);
+      for (let from = fromBlock; from <= currentBlock; from += this.options.batchSize) {
+        await this.persistRange(await this.collectRange(from, Math.min(currentBlock, from + this.options.batchSize - 1)));
+      }
+    }
+    return rewound;
+  }
+
+  private async pollOnce(now = () => performance.now()): Promise<void> {
+    await this.pollConfirmedBlocks();
+    if (this.options.scope !== 'mainnet-activation') return this.indexUnresolvedTransactions();
+
+    // One serial recovery sweep. Yield to the same verified block poll between
+    // complete wallet and transaction operations, never inside a repair/write.
+    let nextPoll = now() + BLOCK_POLL_MS;
+    await this.indexUnresolvedTransactions(async () => {
+      if (now() < nextPoll) return;
+      if (await this.pollConfirmedBlocks()) {
+        throw new Error('Canonical history changed. Reload unresolved transactions on the next poll.');
+      }
+      nextPoll = now() + BLOCK_POLL_MS;
+    });
   }
 
   private collectHeaders(numbers: number[]) {
@@ -406,14 +425,15 @@ class Indexer {
     await verifyNetworkIdentity(this.provider, chainId, config.EXPECTED_GENESIS_HASH, release?.mainnetProfile);
   }
 
-  private async reconcileCanonicalHistory(): Promise<void> {
+  private async reconcileCanonicalHistory(): Promise<boolean> {
     const stored = await governanceRepository.recentBlocks(config.INDEXER_REORG_HISTORY);
-    if (stored.length === 0) return;
+    if (stored.length === 0) return false;
     const ancestor = await findReorgAncestor(stored.map((block) => ({ blockNumber: block.blockNumber, blockHash: block.blockHash })), async (blockNumber) => (await this.callWithRetry(() => this.provider.getBlock(blockNumber)))?.hash ?? null);
-    if (ancestor === null) return;
+    if (ancestor === null) return false;
     const rewindTo = reorgRewindTarget(ancestor, this.boundary, this.options.scope);
     logger.warn("Canonical parent mismatch; deleting derived data and rescanning", { rewindTo });
     await governanceRepository.rollbackAbove(rewindTo);
+    return true;
   }
 
   private async indexGovernanceEvents(fromBlock: number, toBlock: number): Promise<{ events: Array<Record<string, unknown>>; projections: RangeProjection[]; observations: CanonicalRangeObservation[] }> {
@@ -450,7 +470,7 @@ class Indexer {
     return { events, projections, observations };
   }
 
-  private async indexUnresolvedTransactions(): Promise<void> {
+  private async indexUnresolvedTransactions(pollIfDue?: () => Promise<void>): Promise<void> {
     const transactions = await stakingRepository.getOpenUnresolvedTransactions();
     if (transactions.length === 0) return;
 
@@ -475,6 +495,7 @@ class Indexer {
     >();
 
     for (const [stakerAddress, stakerTransactions] of groupedByStaker) {
+      if (pollIfDue) await pollIfDue();
       const [chainNonce, pendingNonce] = await Promise.all([
         this.callWithRetry(() =>
           this.provider.getTransactionCount(stakerAddress, "latest"),
@@ -510,6 +531,7 @@ class Indexer {
     }
 
     for (const tx of transactions) {
+      if (pollIfDue) await pollIfDue();
       const diagnostics = nonceDiagnostics.get(tx.txHash.toLowerCase());
       const firstSeenAt =
         tx.firstSeenAt instanceof Date
