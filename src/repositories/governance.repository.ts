@@ -1,4 +1,4 @@
-import { Op, Transaction } from "sequelize";
+import { Op, QueryTypes, Transaction, type QueryInterface } from "sequelize";
 import type { StakingScope } from "../services/mainnet-eligibility";
 import { ethers } from "ethers";
 import sequelize from "../models/db.model";
@@ -8,6 +8,10 @@ import {
 } from "../models/index.model";
 import { AppError } from "../helpers/appError.helper";
 import StakingActivity from "../models/stakingActivity.model";
+
+// Sequelize v6 exposes quoteTable on the dialect generator at runtime.
+// Resolve the actual model schemas, including isolated recovery/test schemas.
+const tables = sequelize.getQueryInterface().queryGenerator as Pick<QueryInterface, "quoteTable">;
 
 export interface CanonicalBlock {
   number: number;
@@ -59,8 +63,7 @@ export class GovernanceRepository {
     // an earlier retained state, so replay their retained event history in canonical order.
     await GovernanceProposal.destroy({ where: {}, transaction });
     await Activation.destroy({ where: {}, transaction });
-    const events = await ContractEvent.findAll({ where: { blockNumber: { [Op.lte]: blockNumber } }, order: [["blockNumber", "ASC"], ["logIndex", "ASC"]], transaction });
-    for (const event of events) {
+    for await (const event of this.retainedProjectionEvents(transaction, blockNumber)) {
       const payload = event.payload as Record<string, string>;
       // Event names overlap between GovernanceHub release notices and Governor lifecycle events.
       // Only the latter may rebuild the Governor projection after a rollback.
@@ -81,22 +84,49 @@ export class GovernanceRepository {
     }
   }
 
+  private async *retainedProjectionEvents(transaction: Transaction, blockNumber: number) {
+    // A transaction-local cursor streams one ordered scan. Rollback also closes
+    // it automatically if applying a projection fails part-way through replay.
+    const events = tables.quoteTable(ContractEvent.getTableName());
+    await sequelize.query(`DECLARE retained_projection_events NO SCROLL CURSOR FOR
+      SELECT "eventName", "payload", "blockNumber", "contractVersion" FROM ${events}
+      WHERE "blockNumber" <= $1 AND "payload"->>'__contractKind' = 'governance'
+        AND "eventName" IN ('Armed','Disarmed','ProposalCreated','ProposalExecuted','ProposalCanceled')
+      ORDER BY "blockNumber", "logIndex", "id"`, { bind: [blockNumber], transaction });
+    type Event = Pick<ContractEvent, "eventName" | "payload" | "blockNumber" | "contractVersion">;
+    while (true) {
+      const batch = await sequelize.query<Event>("FETCH FORWARD 128 FROM retained_projection_events",
+        { type: QueryTypes.SELECT, transaction });
+      yield* batch;
+      if (batch.length < 128) break;
+    }
+    await sequelize.query("CLOSE retained_projection_events", { transaction });
+  }
+
   private async restoreCanonicalPoolBounds(transaction: Transaction, blockNumber: number): Promise<void> {
-    const blocks = await IndexedBlock.findAll({ where: { blockNumber: { [Op.lte]: blockNumber }, miner: { [Op.not]: null } }, order: [["blockNumber", "ASC"]], transaction });
-    const bounds = new Map<string, { first: number; last: number; timestamp: number }>();
-    for (const block of blocks) {
-      const miner = block.miner?.toLowerCase();
-      if (!miner || /^0x0{40}$/.test(miner)) continue;
-      const current = bounds.get(miner);
-      if (current) { current.last = block.blockNumber; current.timestamp = block.timestamp; }
-      else bounds.set(miner, { first: block.blockNumber, last: block.blockNumber, timestamp: block.timestamp });
-    }
-    const pools = await PoolAddress.findAll({ transaction, lock: transaction.LOCK.UPDATE });
-    for (const pool of pools) {
-      const canonical = bounds.get(pool.address.toLowerCase());
-      if (canonical) await pool.update({ firstSeenBlock: canonical.first, lastSeenBlock: canonical.last, lastSeenTimestamp: canonical.timestamp }, { transaction });
-      else if (pool.firstSeenBlock > blockNumber) await pool.destroy({ transaction });
-    }
+    // Keep all retained headers in Postgres. Timestamps may regress, so join
+    // the last height back to its header rather than taking MAX(timestamp).
+    const blocks = tables.quoteTable(IndexedBlock.getTableName());
+    const pools = tables.quoteTable(PoolAddress.getTableName());
+    await sequelize.query(`
+      WITH bounds AS (
+        SELECT lower("miner") AS miner, min("blockNumber") AS first_seen, max("blockNumber") AS last_seen
+        FROM ${blocks}
+        WHERE "blockNumber" <= $1 AND "miner" IS NOT NULL AND "miner" <> '' AND lower("miner") <> $2
+        GROUP BY lower("miner")
+      ), restored AS (
+        UPDATE ${pools} AS p
+           SET "firstSeenBlock" = b.first_seen, "lastSeenBlock" = b.last_seen,
+               "lastSeenTimestamp" = tail."timestamp", "updatedAt" = CURRENT_TIMESTAMP
+          FROM bounds AS b JOIN ${blocks} AS tail ON tail."blockNumber" = b.last_seen
+         WHERE lower(p."address") = b.miner
+           AND (p."firstSeenBlock", p."lastSeenBlock", p."lastSeenTimestamp")
+             IS DISTINCT FROM (b.first_seen, b.last_seen, tail."timestamp")
+      )
+      DELETE FROM ${pools} AS p
+       WHERE p."firstSeenBlock" > $1
+         AND NOT EXISTS (SELECT 1 FROM bounds AS b WHERE b.miner = lower(p."address"))
+    `, { bind: [blockNumber, ethers.ZeroAddress], transaction });
   }
 
   public async replaceEvents(events: Array<Record<string, unknown>>): Promise<void> {
