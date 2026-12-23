@@ -105,12 +105,14 @@ class Indexer {
 
       logger.info(`Indexing from block ${fromBlock} to ${latestBlock}`);
 
+      // The first poll immediately revalidates the cursor and fetches the
+      // next range. Chasing a constantly moving tip here can starve recovery.
       await catchUpConfirmedRanges(fromBlock, latestBlock, step, async (from, to, confirmed) => {
         await this.persistRange(await this.collectRange(from, to));
         if (from % 500 < step || to === confirmed) {
           logger.info(`Progress: Indexed up to block ${to}/${confirmed}`);
         }
-      }, () => this.confirmedHead());
+      }, async () => this.options.scope === 'mainnet-activation' ? latestBlock : this.confirmedHead());
 
       logger.info("Past blocks indexing completed.");
       this.isIndexing = false;
@@ -428,9 +430,43 @@ class Indexer {
   private async reconcileCanonicalHistory(): Promise<boolean> {
     const stored = await governanceRepository.recentBlocks(config.INDEXER_REORG_HISTORY);
     if (stored.length === 0) return false;
-    const ancestor = await findReorgAncestor(stored.map((block) => ({ blockNumber: block.blockNumber, blockHash: block.blockHash })), async (blockNumber) => (await this.callWithRetry(() => this.provider.getBlock(blockNumber)))?.hash ?? null);
+    const mainnet = this.options.scope === 'mainnet-activation';
+    const newest = stored[0];
+    if (mainnet && stored.some(block => !Number.isSafeInteger(block.blockNumber) ||
+        block.blockNumber < this.boundary || !ethers.isHexString(block.blockHash, 32) || block.blockHash === ethers.ZeroHash))
+      throw new Error('Invalid stored canonical recovery evidence');
+    const header = async (height: number) => {
+      const block = checkedHeader(height, await this.callWithRetry(() => this.provider.getBlock(height)));
+      if (!ethers.isHexString(block.hash, 32) || block.hash === ethers.ZeroHash || !ethers.isHexString(block.parentHash, 32))
+        throw new Error('Invalid canonical recovery header');
+      return { number: height, hash: block.hash.toLowerCase(), parent: block.parentHash.toLowerCase() };
+    };
+    // A lagging RPC may report null for a perfectly valid retained block.
+    // Require positive evidence on one contiguous branch down to the ancestor.
+    let child: Awaited<ReturnType<typeof header>> | undefined;
+    const observed = new Map<number, string>();
+    const ancestor = await findReorgAncestor(stored, async height => {
+      if (!mainnet) return (await this.callWithRetry(() => this.provider.getBlock(height)))?.hash ?? null;
+      const block = await header(height);
+      if (child && (child.number !== height + 1 || child.parent !== block.hash))
+        throw new Error('Discontinuous canonical recovery evidence');
+      child = block;
+      observed.set(height, block.hash);
+      return block.hash;
+    });
     if (ancestor === null) return false;
     const rewindTo = reorgRewindTarget(ancestor, this.boundary, this.options.scope);
+    if (mainnet) {
+      await this.verifyIdentity();
+      if (await this.confirmedHead() < newest.blockNumber)
+        throw new Error('Canonical replacement is not sufficiently confirmed');
+      const [anchor, tip, current] = await Promise.all([
+        header(rewindTo), header(newest.blockNumber), governanceRepository.recentBlocks(1),
+      ]);
+      if (anchor.hash !== observed.get(rewindTo) || tip.hash !== observed.get(newest.blockNumber) ||
+          current[0]?.blockNumber !== newest.blockNumber || current[0].blockHash !== newest.blockHash)
+        throw new Error('Canonical recovery evidence changed before replay');
+    }
     logger.warn("Canonical parent mismatch; deleting derived data and rescanning", { rewindTo });
     await governanceRepository.rollbackAbove(rewindTo);
     return true;
