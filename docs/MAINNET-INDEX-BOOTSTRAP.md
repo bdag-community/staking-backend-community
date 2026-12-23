@@ -48,3 +48,11 @@ Each response validates the network and indexed watermark against canonical RPC 
 ## Single trusted reverse proxy
 
 Set `TRUST_PROXY_HOPS=1` only for a private API reachable exclusively through the trusted Caddy proxy. Caddy must replace `X-Forwarded-For` with the verified client address after checking its origin gate. Express then uses the nearest forwarded address for rate limits and ignores earlier caller-supplied entries. Direct API access must remain unavailable. The default is no proxy trust; values other than 0, 1 or false are rejected. Existing Testnet deployments are unchanged unless explicitly opted in.
+
+## Mainnet voting eligibility
+
+Use the existing `GET /api/v1/eligibility/{currentVotingEpoch}` after the index reports ready. Each API process builds one snapshot on demand. A cold request returns HTTP 503 with `Retry-After: 15`. Retry after that interval on the same process. A restart or epoch change requires another build. A failed check returns 503 and never publishes partial voting power. Check API and index health before retrying repeated failures.
+
+Only finalized earnings from the preceding epoch count. Delegation changes take effect next epoch, and pool registrations aid discovery. Explicit pool lists and exact agreement with both native chamber totals are required. The service excludes Legacy activity only after the credential confirms V2 as the source for that earning epoch. Exited stakes, reallocations and pool operators remain in the census.
+
+Each read rechecks the sealed release, current epoch, chamber readiness and totals, canonical snapshot hash, index coverage and at least 64 confirmations. A build stops dispatching new reads on failure or after ten minutes. Each wallet query uses the bounded Mainnet read provider. No snapshot is persisted in the database.

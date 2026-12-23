@@ -1,4 +1,4 @@
-import { RpcReadProvider } from "./rpc-read-provider";
+import { MainnetApiReadProvider, RpcReadProvider } from "./rpc-read-provider";
 import {GovernanceReader} from "./governance-reader";
 import { ethers } from "ethers";
 import { createHash } from "crypto";
@@ -12,7 +12,9 @@ import blockchainService from "./blockchain.service";
 import apyService from "./apy.service";
 import { buildEligibilitySnapshot, parseEligibilityManifest, EligibilityRpc } from "./governance-eligibility";
 import { createReadSingleFlight } from "./read-single-flight";
-import { loadEpochRelease } from "./epoch-release";
+import { loadEpochRelease, parseEpochRelease } from "./epoch-release";
+import { MainnetEligibility } from "./mainnet-eligibility";
+import logger from "../helpers/logger.helper";
 import { getIndexingStatus, requireMainnetIndexReady } from './indexing-status';
 
 const MAX_REGISTRATION_AGE_MS = 15 * 60 * 1000;
@@ -126,6 +128,9 @@ export class GovernanceService {
     catch(error){if(error instanceof AppError)throw error;throw new AppError('Complete voting source evidence is unavailable. Please retry.',503);}
   }
 
+  private readonly mainnetEligibility = new MainnetEligibility(reason => logger.warn('Eligibility census unavailable', { reason }));
+  private eligibilityProvider?: MainnetApiReadProvider;
+
   public async getEligibility(epochRaw: string) {
     const epoch = Number(epochRaw);
     if (!Number.isSafeInteger(epoch) || epoch < 0) throw new AppError("Invalid epoch", 400);
@@ -139,6 +144,19 @@ export class GovernanceService {
       let parsed: unknown;
       try { parsed = JSON.parse(rawManifest.toString("utf8")); } catch { throw new AppError("Eligibility fixture manifest is invalid", 503); }
       const manifest = parseEligibilityManifest(parsed, Number(config.NETWORK_ID));
+      if (Number(config.NETWORK_ID) === 1404) {
+        const profile = parseEpochRelease(parsed, 1404)?.mainnetProfile;
+        if (!profile || profile.genesisHash.toLowerCase() !== config.EXPECTED_GENESIS_HASH.toLowerCase()) {
+          throw new AppError("Mainnet eligibility profile mismatch", 503);
+        }
+        const provider = this.eligibilityProvider ??= new MainnetApiReadProvider(config.RPC_URL);
+        return await this.mainnetEligibility.get(epoch, {
+          profile, digest: manifestHash, manifest, registry: this.registry, confirmations: config.INDEXER_CONFIRMATIONS,
+          read: (method, params) => provider.send(method, params),
+          census: (epoch, confirmed, scope) => governanceRepository.eligibilityCensus(epoch, confirmed, scope),
+          indexedHash: (number, confirmed) => governanceRepository.eligibilityBoundary(number, confirmed),
+        });
+      }
       const provider = new RpcReadProvider(config.RPC_URL, undefined, { batchMaxCount: 1 });
       try {
         const provisionalHead = await provider.getBlockNumber();
